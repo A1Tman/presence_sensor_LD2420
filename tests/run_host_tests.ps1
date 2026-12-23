@@ -50,3 +50,36 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
   exit $LASTEXITCODE
 }
+
+# Whole-firmware scenarios: main.c + ha_mqtt.c + ld2420.c against a simulated
+# radar, broker and clock.
+$FirmwareExe = Join-Path $OutDir "firmware_host_test.exe"
+
+gcc `
+  -std=gnu11 `
+  -Wall `
+  -Wextra `
+  -Werror `
+  -Wno-unused-parameter `
+  -include "$Root\tests\fakes\test_secrets.h" `
+  -I "$Root\tests\fakes" `
+  -I "$Root\components\ha_mqtt\include" `
+  -I "$Root\components\ld2420\include" `
+  -I "$Root\components\ota_update\include" `
+  -I "$Root\main" `
+  -I "$CJsonDir" `
+  "$Root\tests\firmware_host_test.c" `
+  "$Root\main\main.c" `
+  "$Root\components\ha_mqtt\ha_mqtt.c" `
+  "$Root\components\ld2420\ld2420.c" `
+  "$CJsonDir\cJSON.c" `
+  -o $FirmwareExe
+
+if ($LASTEXITCODE -ne 0) {
+  exit $LASTEXITCODE
+}
+
+& $FirmwareExe
+if ($LASTEXITCODE -ne 0) {
+  exit $LASTEXITCODE
+}

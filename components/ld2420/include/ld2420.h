@@ -84,6 +84,9 @@ typedef struct {
 // Public functions
 ld2420_t* ld2420_create(void);
 void ld2420_destroy(ld2420_t* sensor);
+// Set up the UART and switch the radar to Energy Mode. Returns ESP_ERR_NOT_FOUND
+// if the UART is ready but the radar does not answer: ld2420_update() and
+// ld2420_recover() still work then. Any other error is fatal.
 esp_err_t ld2420_begin(ld2420_t* sensor, uart_port_t uart_port, gpio_num_t tx_pin, gpio_num_t rx_pin, int baud_rate);
 esp_err_t ld2420_begin_with_ot2(ld2420_t* sensor, uart_port_t uart_port, gpio_num_t tx_pin, 
                                   gpio_num_t rx_pin, gpio_num_t ot2_pin, int baud_rate);

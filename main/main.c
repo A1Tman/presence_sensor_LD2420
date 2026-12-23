@@ -34,7 +34,8 @@
 
 // ==================== CONSTANTS ====================
 #define DIST_MIN_VALID_CM          10
-#define DIST_MAX_VALID_CM          400
+#define DIST_MAX_VALID_CM          (LD2420_GATE_COUNT * 70)  // full radar range, 11.2 m
+#define MOVEMENT_MAX_CM            400     // distance changes beyond this are too noisy to count as movement
 #define MOVEMENT_THRESHOLD_MIN_CM  1
 #define MOVEMENT_THRESHOLD_MAX_CM  50
 #define PRESENCE_TIMEOUT_MIN_S     5
@@ -48,16 +49,25 @@
 // A freshly installed OTA image must reach MQTT and see valid radar frames
 // within this window, otherwise the bootloader falls back to the old image.
 #define OTA_ROLLBACK_TIMEOUT_S     300
-#define RAW_PRESENCE_STALE_US      (2LL * 1000000LL)
+// A longer pause between radar frames does not count towards the presence timeout.
+#define RADAR_GAP_US               (2LL * 1000000LL)
+// No frame for this long: presence is reported as unavailable. Longer than the
+// pause caused by writing settings to the radar.
+#define RADAR_OFFLINE_US           (10LL * 1000000LL)
 #define MOVEMENT_LOG_INTERVAL_US   (2LL * 1000000LL)
 #define APPLY_CONFIG_TASK_STACK    4096
 #define APPLY_CONFIG_TASK_PRIO     3
 // Radar settings changed from HA are written once they stop changing.
 #define APPLY_DEBOUNCE_US          (2LL * 1000000LL)
+#define APPLY_MAX_ATTEMPTS         3
+#define APPLY_RETRY_MS             5000
 // Radar watchdog: no valid frame for this long means the radar has stopped
 // streaming (e.g. stuck in command mode after a brown-out); restart it.
 #define RADAR_SILENT_US            (30LL * 1000000LL)
 #define RADAR_RETRY_US             (120LL * 1000000LL)
+// Settings that could not be read at boot are read again at this interval.
+#define RADAR_SYNC_RETRY_US        (60LL * 1000000LL)
+#define FATAL_RESTART_DELAY_MS     10000
 // Any wall-clock time before this means SNTP has not synced yet.
 #define MIN_VALID_EPOCH_S          1700000000LL
 
@@ -118,11 +128,11 @@ static int s_presence_timeout_sec = 30;     // Hold presence after movement
 static int s_distance_history[3] = {-1, -1, -1};
 static int s_history_idx = 0;
 static bool s_current_presence = false;
+static bool s_presence_known = false;       // at least one radar reading
+static bool s_radar_online = false;         // frames within RADAR_OFFLINE_US
 static int64_t s_last_presence_time = -1;
-static int64_t s_last_raw_presence_time = -1;
 static int64_t s_last_movement_log_time = -1;
-static bool s_raw_presence_active = false;
-static int s_last_distance = -1;
+static int s_last_distance = -1;            // latest distance of this visit
 static ld2420_t* s_sensor = NULL;
 static bool s_sensor_ready = false;
 static bool s_wifi_connected = false;
@@ -140,6 +150,11 @@ static int s_ld_maintain_sens = 150; // 0..65535
 static int s_ld_sensitivity = -1;         // HA_MQTT_SENSITIVITY_*, -1 = custom/unknown
 static bool s_ld_sensitivity_pending = false; // preset chosen in HA, not yet written
 static bool s_ld_config_synced = false;  // radar settings read successfully
+static uint32_t s_ld_revision = 0;       // bumped by every setting changed in HA
+// Settings the radar last reported; restored when a change cannot be written.
+static struct {
+    int min_gate, max_gate, delay_s, trigger_sens, maintain_sens, sensitivity;
+} s_ld_reported = {.max_gate = GATE_MAX, .sensitivity = -1};
 static int64_t s_last_radar_frame_us = 0; // main task only
 
 static bool detect_movement(int distance_cm) {
@@ -158,19 +173,20 @@ static bool detect_movement(int distance_cm) {
     return (max_dist - min_dist) >= s_movement_threshold_cm;
 }
 
+// Called for every radar frame. Without frames nothing is known about the room,
+// so presence is only ever cleared here and never by a timer alone.
 static void update_presence_state(bool raw_present, int distance_cm) {
-    bool valid_distance = (distance_cm >= DIST_MIN_VALID_CM && distance_cm <= DIST_MAX_VALID_CM);
+    bool valid_distance = raw_present &&
+                          distance_cm >= DIST_MIN_VALID_CM && distance_cm <= DIST_MAX_VALID_CM;
     int64_t now = esp_timer_get_time();
     bool movement = false;
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    s_raw_presence_active = raw_present;
     if (raw_present) {
-        s_last_raw_presence_time = now;
         s_last_presence_time = now;
     }
 
-    if (valid_distance) {
+    if (distance_cm >= DIST_MIN_VALID_CM && distance_cm <= MOVEMENT_MAX_CM) {
         movement = detect_movement(distance_cm);
         if (movement) {
             s_last_presence_time = now;
@@ -182,8 +198,8 @@ static void update_presence_state(bool raw_present, int distance_cm) {
         }
     }
 
-    // Occupancy stays on while the radar reports presence and can still be
-    // extended briefly after movement if packets go idle or become noisy.
+    // Occupancy stays on while the radar reports presence and is held for the
+    // presence timeout after the last presence or movement.
     bool hold_active = false;
     if (s_last_presence_time >= 0) {
         int64_t time_since_presence = (now - s_last_presence_time) / 1000000LL;
@@ -192,24 +208,41 @@ static void update_presence_state(bool raw_present, int distance_cm) {
     bool presence = (raw_present || movement || hold_active);
 
     bool should_publish = false;
-    int publish_distance_mm = (s_last_distance >= 0) ? s_last_distance * 10 : -1;
-
     if (valid_distance && (s_last_distance < 0 || abs(distance_cm - s_last_distance) > 3)) {
         s_last_distance = distance_cm;
-        publish_distance_mm = distance_cm * 10; // Convert to mm
         should_publish = true;
     }
 
-    if (presence != s_current_presence) {
+    if (!s_presence_known || presence != s_current_presence) {
         ESP_LOGI(TAG, "Presence: %s", presence ? "ON" : "OFF");
+        s_presence_known = true;
         s_current_presence = presence;
         should_publish = true;
+        if (!presence) {
+            // The next visit starts without distances from this one.
+            s_last_distance = -1;
+            for (int i = 0; i < 3; i++) s_distance_history[i] = -1;
+        }
     }
+    int publish_distance_mm = (s_last_distance >= 0) ? s_last_distance * 10 : -1;
     xSemaphoreGive(s_state_mutex);
 
     if (should_publish) {
         ha_mqtt_publish_presence(presence, publish_distance_mm);
     }
+}
+
+// Note the arrival of a radar frame. Time without frames is taken out of the
+// presence timeout: the room was not seen to be empty during a gap.
+static void note_radar_frame(void) {
+    int64_t now = esp_timer_get_time();
+    int64_t gap = now - s_last_radar_frame_us;
+    if (s_last_radar_frame_us > 0 && gap > RADAR_GAP_US) {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        if (s_last_presence_time >= 0) s_last_presence_time += gap;
+        xSemaphoreGive(s_state_mutex);
+    }
+    s_last_radar_frame_us = now;
 }
 
 // ==================== LD2420 CALLBACKS ====================
@@ -239,7 +272,7 @@ void onStateChange(LD2420_DetectionState oldState, LD2420_DetectionState newStat
 // Callback for data updates (called frequently)
 void onDataUpdate(ld2420_data_t data) {
     if (s_sensor == NULL) return;
-    if (data.isValid) s_last_radar_frame_us = esp_timer_get_time();
+    if (data.isValid) note_radar_frame();
 
     update_presence_state(data.state == LD2420_DETECTION_ACTIVE, data.distance);
 
@@ -351,11 +384,11 @@ static void set_presence_timeout_ms(int val_ms) {
 
 // LD2420 tuning get/set (exposed to MQTT)
 static int  get_ld_min_gate(void)        { xSemaphoreTake(s_state_mutex, portMAX_DELAY); int v=s_ld_min_gate; xSemaphoreGive(s_state_mutex); return v; }
-static void set_ld_min_gate(int v)       { xSemaphoreTake(s_state_mutex, portMAX_DELAY); if (v < GATE_MIN) v = GATE_MIN; if (v > GATE_MAX) v = GATE_MAX; s_ld_min_gate = v; if (s_ld_min_gate > s_ld_max_gate) s_ld_max_gate = s_ld_min_gate; xSemaphoreGive(s_state_mutex); ESP_LOGI(TAG, "LD min_gate=%d", s_ld_min_gate); schedule_apply_ld_config(); }
+static void set_ld_min_gate(int v)       { xSemaphoreTake(s_state_mutex, portMAX_DELAY); if (v < GATE_MIN) v = GATE_MIN; if (v > GATE_MAX) v = GATE_MAX; s_ld_revision++; s_ld_min_gate = v; if (s_ld_min_gate > s_ld_max_gate) s_ld_max_gate = s_ld_min_gate; xSemaphoreGive(s_state_mutex); ESP_LOGI(TAG, "LD min_gate=%d", s_ld_min_gate); schedule_apply_ld_config(); }
 static int  get_ld_max_gate(void)        { xSemaphoreTake(s_state_mutex, portMAX_DELAY); int v=s_ld_max_gate; xSemaphoreGive(s_state_mutex); return v; }
-static void set_ld_max_gate(int v)       { xSemaphoreTake(s_state_mutex, portMAX_DELAY); if (v < GATE_MIN) v = GATE_MIN; if (v > GATE_MAX) v = GATE_MAX; s_ld_max_gate = v; if (s_ld_max_gate < s_ld_min_gate) s_ld_min_gate = s_ld_max_gate; xSemaphoreGive(s_state_mutex); ESP_LOGI(TAG, "LD max_gate=%d", s_ld_max_gate); schedule_apply_ld_config(); }
+static void set_ld_max_gate(int v)       { xSemaphoreTake(s_state_mutex, portMAX_DELAY); if (v < GATE_MIN) v = GATE_MIN; if (v > GATE_MAX) v = GATE_MAX; s_ld_revision++; s_ld_max_gate = v; if (s_ld_max_gate < s_ld_min_gate) s_ld_min_gate = s_ld_max_gate; xSemaphoreGive(s_state_mutex); ESP_LOGI(TAG, "LD max_gate=%d", s_ld_max_gate); schedule_apply_ld_config(); }
 static int  get_ld_delay_s(void)        { xSemaphoreTake(s_state_mutex, portMAX_DELAY); int v=s_ld_delay_s; xSemaphoreGive(s_state_mutex); return v; }
-static void set_ld_delay_s(int v)       { xSemaphoreTake(s_state_mutex, portMAX_DELAY); if (v < RADAR_HOLD_MIN_S) v = RADAR_HOLD_MIN_S; if (v > RADAR_HOLD_MAX_S) v = RADAR_HOLD_MAX_S; s_ld_delay_s = v; xSemaphoreGive(s_state_mutex); ESP_LOGI(TAG, "LD delay_s=%d", s_ld_delay_s); schedule_apply_ld_config(); }
+static void set_ld_delay_s(int v)       { xSemaphoreTake(s_state_mutex, portMAX_DELAY); if (v < RADAR_HOLD_MIN_S) v = RADAR_HOLD_MIN_S; if (v > RADAR_HOLD_MAX_S) v = RADAR_HOLD_MAX_S; s_ld_revision++; s_ld_delay_s = v; xSemaphoreGive(s_state_mutex); ESP_LOGI(TAG, "LD delay_s=%d", s_ld_delay_s); schedule_apply_ld_config(); }
 
 static uint32_t preset_threshold(int level, const uint32_t *table, int gate) {
     uint32_t v = table[gate] * SENSITIVITY_SCALE_PCT[level] / 100U;
@@ -388,12 +421,15 @@ static void set_sensitivity(int level) {
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_ld_sensitivity = level;
     s_ld_sensitivity_pending = true;
+    s_ld_revision++;
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "LD sensitivity preset=%d", level);
     schedule_apply_ld_config();
 }
 
-static void update_ld_state_from_snapshot(const ld2420_config_snapshot_t *snapshot) {
+// Take over the settings the radar reports. A setting changed in HA since
+// `revision` was read is newer and is kept; it is about to be written.
+static void update_ld_state_from_snapshot(const ld2420_config_snapshot_t *snapshot, uint32_t revision) {
     if (!snapshot) return;
 
     int min_gate = snapshot->min_gate;
@@ -411,36 +447,53 @@ static void update_ld_state_from_snapshot(const ld2420_config_snapshot_t *snapsh
     if (delay_s > RADAR_HOLD_MAX_S) delay_s = RADAR_HOLD_MAX_S;
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    s_ld_min_gate = min_gate;
-    s_ld_max_gate = max_gate;
-    s_ld_delay_s = delay_s;
-    s_ld_trigger_sens = trig0_local;
-    s_ld_maintain_sens = hold0_local;
+    s_ld_reported.min_gate = min_gate;
+    s_ld_reported.max_gate = max_gate;
+    s_ld_reported.delay_s = delay_s;
+    s_ld_reported.trigger_sens = trig0_local;
+    s_ld_reported.maintain_sens = hold0_local;
+    if (revision == s_ld_revision) {
+        s_ld_min_gate = min_gate;
+        s_ld_max_gate = max_gate;
+        s_ld_delay_s = delay_s;
+        s_ld_trigger_sens = trig0_local;
+        s_ld_maintain_sens = hold0_local;
+    }
     xSemaphoreGive(s_state_mutex);
 }
 
-static void sync_ld_sensitivity_from_sensor(void) {
+static uint32_t ld_revision(void) {
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    uint32_t v = s_ld_revision;
+    xSemaphoreGive(s_state_mutex);
+    return v;
+}
+
+static esp_err_t sync_ld_sensitivity_from_sensor(uint32_t revision) {
     uint32_t trig[LD2420_GATE_COUNT] = {0};
     uint32_t maint[LD2420_GATE_COUNT] = {0};
     esp_err_t err = ld2420_read_thresholds(s_sensor, trig, maint);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Unable to read LD2420 gate thresholds (%s)", esp_err_to_name(err));
-        return;
+        return err;
     }
     int level = classify_sensitivity(trig, maint);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    s_ld_sensitivity = level;
+    s_ld_reported.sensitivity = level;
+    if (revision == s_ld_revision) s_ld_sensitivity = level;
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "LD2420 thresholds (move/still per gate), preset=%d:", level);
     for (int g = 0; g < LD2420_GATE_COUNT; ++g) {
         ESP_LOGI(TAG, "  gate %2d (%3d-%3d cm): %5" PRIu32 " / %5" PRIu32,
                  g, g * 70, (g + 1) * 70, trig[g], maint[g]);
     }
+    return ESP_OK;
 }
 
 static esp_err_t sync_ld_config_from_sensor(void) {
     if (!s_sensor) return ESP_ERR_INVALID_STATE;
 
+    uint32_t revision = ld_revision();
     ld2420_config_snapshot_t snapshot = {0};
     esp_err_t err = ld2420_read_config(s_sensor, &snapshot);
     if (err != ESP_OK) {
@@ -448,14 +501,33 @@ static esp_err_t sync_ld_config_from_sensor(void) {
         return err;
     }
 
-    update_ld_state_from_snapshot(&snapshot);
-    sync_ld_sensitivity_from_sensor();
+    update_ld_state_from_snapshot(&snapshot, revision);
+    sync_ld_sensitivity_from_sensor(revision);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_ld_config_synced = true;
     xSemaphoreGive(s_state_mutex);
     ESP_LOGI(TAG, "Synced LD2420 config: min_gate=%d max_gate=%d delay_s=%d trig0=%" PRIu32 " maintain0=%" PRIu32,
              snapshot.min_gate, snapshot.max_gate, snapshot.delay_s,
              snapshot.trigger_sensitivity, snapshot.maintain_sensitivity);
+    return ESP_OK;
+}
+
+// Read the settings and firmware version of a radar that answers commands.
+static esp_err_t identify_radar(void) {
+    esp_err_t err = sync_ld_config_from_sensor();
+    if (err != ESP_OK) return err;
+
+    char fw[48];
+    if (ld2420_read_firmware_version(s_sensor, fw, sizeof(fw)) == ESP_OK) {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        snprintf(s_ld_fw_version, sizeof(s_ld_fw_version), "%.15s", fw);
+        xSemaphoreGive(s_state_mutex);
+        ESP_LOGI(TAG, "LD2420 FW: %s", fw);
+        ha_mqtt_publish_ld2420_fw_version(fw);
+    } else {
+        ESP_LOGW(TAG, "Unable to read LD2420 firmware version");
+    }
+    ha_mqtt_publish_ld2420_config_states();
     return ESP_OK;
 }
 
@@ -466,15 +538,30 @@ static bool ld_config_valid(void) {
     return v;
 }
 
-static void apply_ld_config(void) {
-    if (!s_sensor) return;
+// Ask for the sensitivity preset again after a failed write, unless a newer
+// choice is already waiting.
+static void requeue_sensitivity(int level) {
+    if (level < 0) return;
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    if (!s_ld_sensitivity_pending) {
+        s_ld_sensitivity = level;
+        s_ld_sensitivity_pending = true;
+    }
+    xSemaphoreGive(s_state_mutex);
+}
+
+// Write the wanted settings to the radar and read them back. ESP_OK means the
+// published settings are what the radar reports.
+static esp_err_t apply_ld_config(void) {
+    if (!s_sensor) return ESP_ERR_INVALID_STATE;
     if (!ld_config_valid()) {
         // Writing now would push firmware defaults over the radar's settings.
         ESP_LOGW(TAG, "Skipping LD2420 apply: radar settings not read yet");
-        return;
+        return ESP_ERR_INVALID_STATE;
     }
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    uint32_t revision = s_ld_revision;
     int min_gate = s_ld_min_gate;
     int max_gate = s_ld_max_gate;
     int delay_s = s_ld_delay_s;
@@ -510,14 +597,16 @@ static void apply_ld_config(void) {
 
     if (!ld2420_lock(s_sensor, pdMS_TO_TICKS(500))) {
         ESP_LOGW(TAG, "Unable to acquire LD2420 bus for config apply");
-        return;
+        requeue_sensitivity(sens_level);
+        return ESP_ERR_TIMEOUT;
     }
 
     esp_err_t err = ld2420_enter_command_mode(s_sensor);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Failed to enter command mode (%s)", esp_err_to_name(err));
         ld2420_unlock(s_sensor);
-        return;
+        requeue_sensitivity(sens_level);
+        return err;
     }
 
     bool write_ok = true;
@@ -551,7 +640,8 @@ static void apply_ld_config(void) {
 
     if (read_err != ESP_OK) {
         ESP_LOGW(TAG, "Unable to read back LD2420 config (%s)", esp_err_to_name(read_err));
-        return;
+        requeue_sensitivity(sens_level);
+        return read_err;
     }
 
     ESP_LOGI(TAG, "LD2420 reported config: min_gate=%d max_gate=%d delay_s=%d trig0=%" PRIu32 " maintain0=%" PRIu32,
@@ -564,18 +654,48 @@ static void apply_ld_config(void) {
                     ((int)applied.trigger_sensitivity != trig0_local) ||
                     ((int)applied.maintain_sensitivity != hold0_local);
 
-    update_ld_state_from_snapshot(&applied);
-    sync_ld_sensitivity_from_sensor();
-    ha_mqtt_publish_ld2420_config_states();
-
     if (!write_ok) {
         ESP_LOGW(TAG, "One or more LD2420 config writes reported errors");
+        // Remember what the radar has now, but keep the wanted values to retry.
+        update_ld_state_from_snapshot(&applied, revision - 1);
+        sync_ld_sensitivity_from_sensor(revision - 1);
+        requeue_sensitivity(sens_level);
+        return ESP_FAIL;
     }
+
+    update_ld_state_from_snapshot(&applied, revision);
+    err = sync_ld_sensitivity_from_sensor(revision);
+    if (err != ESP_OK && sens_level >= 0) {
+        requeue_sensitivity(sens_level);
+        return err;
+    }
+    ha_mqtt_publish_ld2420_config_states();
+
     if (mismatch) {
         ESP_LOGW(TAG, "LD2420 applied values differ from requested");
-    } else if (write_ok) {
+    } else {
         ESP_LOGI(TAG, "LD2420 configuration verified");
     }
+    return ESP_OK;
+}
+
+// Give up on a change the radar does not accept and show its real settings.
+static void revert_ld_config(uint32_t revision) {
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    bool newer_change = revision != s_ld_revision;
+    if (!newer_change) {
+        s_ld_min_gate = s_ld_reported.min_gate;
+        s_ld_max_gate = s_ld_reported.max_gate;
+        s_ld_delay_s = s_ld_reported.delay_s;
+        s_ld_trigger_sens = s_ld_reported.trigger_sens;
+        s_ld_maintain_sens = s_ld_reported.maintain_sens;
+        s_ld_sensitivity = s_ld_reported.sensitivity;
+        s_ld_sensitivity_pending = false;
+    }
+    xSemaphoreGive(s_state_mutex);
+    if (newer_change) return;  // that change gets its own attempts
+    ESP_LOGE(TAG, "Radar did not accept the new settings; showing its current ones");
+    ha_mqtt_publish_ld2420_config_states();
 }
 
 static void apply_ld_config_task(void *arg) {
@@ -583,7 +703,15 @@ static void apply_ld_config_task(void *arg) {
 
     while (1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        apply_ld_config();
+        uint32_t revision = 0;
+        esp_err_t err = ESP_FAIL;
+        for (int attempt = 1; attempt <= APPLY_MAX_ATTEMPTS; ++attempt) {
+            if (attempt > 1) vTaskDelay(pdMS_TO_TICKS(APPLY_RETRY_MS));
+            revision = ld_revision();
+            err = apply_ld_config();
+            if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) break;
+        }
+        if (err != ESP_OK) revert_ld_config(revision);
     }
 }
 
@@ -632,16 +760,13 @@ static void collect_oled_snapshot(oled_status_snapshot_t *out_snapshot) {
         return;
     }
 
-    ld2420_t *sensor = s_sensor;
-    ld2420_data_t sensor_data = sensor ? ld2420_get_current_data(sensor) : (ld2420_data_t){0};
-
     memset(out_snapshot, 0, sizeof(*out_snapshot));
     out_snapshot->distance_cm = -1;
     out_snapshot->rssi_dbm = 0;
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     out_snapshot->sensor_ready = s_sensor_ready;
-    out_snapshot->sensor_packets_valid = sensor_data.isValid;
+    out_snapshot->sensor_packets_valid = s_radar_online;
     out_snapshot->presence = s_current_presence;
     out_snapshot->wifi_connected = s_wifi_connected;
     out_snapshot->ip_last_octet = s_ip_last_octet;
@@ -666,16 +791,9 @@ static void collect_oled_snapshot(oled_status_snapshot_t *out_snapshot) {
 }
 
 // ==================== MQTT SETUP ====================
-static void start_mqtt(void) {
-    // Guard: only initialise once. On subsequent WiFi reconnects the MQTT
-    // client handles reconnection internally; we just kick it explicitly in
-    // case its backoff timer has stalled.
-    static bool s_mqtt_initialized = false;
-    if (s_mqtt_initialized) {
-        ha_mqtt_reconnect_if_disconnected();
-        return;
-    }
-
+// Prepare the MQTT module. Runs before the radar and Wi-Fi start: states
+// published earlier than this would be lost.
+static void init_mqtt(void) {
     char uri[96];
 #ifdef MQTT_BROKER_CA_CERT_PEM
     const char *ca_pem = MQTT_BROKER_CA_CERT_PEM;
@@ -730,8 +848,20 @@ static void start_mqtt(void) {
     };
 
     ha_mqtt_init(&cfg);
+}
+
+// Called every time Wi-Fi gets an IP address.
+static void start_mqtt(void) {
+    // On later Wi-Fi reconnects the MQTT client handles reconnection
+    // internally; we just kick it explicitly in case its backoff timer has
+    // stalled.
+    static bool s_mqtt_started = false;
+    if (s_mqtt_started) {
+        ha_mqtt_reconnect_if_disconnected();
+        return;
+    }
     ha_mqtt_start();
-    s_mqtt_initialized = true;
+    s_mqtt_started = true;
 }
 
 // Firmware before 2.4.0 let the Wi-Fi driver persist its config (SSID and
@@ -830,6 +960,14 @@ static esp_err_t wifi_init(void) {
 }
 
 // ==================== MAIN ====================
+// Start-up failed for a reason other than the radar (e.g. out of memory). A
+// restart is the only way out; a new OTA image is rolled back by it.
+static void restart_after_fatal_error(void) {
+    ESP_LOGE(TAG, "Start-up failed, restarting in %d s", FATAL_RESTART_DELAY_MS / 1000);
+    vTaskDelay(pdMS_TO_TICKS(FATAL_RESTART_DELAY_MS));
+    esp_restart();
+}
+
 void app_main(void) {
     esp_log_level_set("*", ESP_LOG_INFO);
     esp_log_level_set("LD2420_LIB", ESP_LOG_INFO);
@@ -868,6 +1006,7 @@ void app_main(void) {
 
     // Restore persisted tunables before anything reads or publishes them.
     app_config_load();
+    init_mqtt();
 
     if (!oled_status_init(collect_oled_snapshot, DEVICE_VERSION)) {
         ESP_LOGW(TAG, "OLED status display init failed");
@@ -877,45 +1016,35 @@ void app_main(void) {
     s_sensor = ld2420_create();
     if (s_sensor == NULL) {
         ESP_LOGE(TAG, "Failed to create sensor instance!");
+        restart_after_fatal_error();
         return;
     }
 
     ret = ld2420_begin_with_ot2(s_sensor, UART_PORT, UART_TX_PIN, 
                                 UART_RX_PIN, OT2_PIN, BAUD_RATE);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize sensor!");
-        ESP_LOGE(TAG, "Check connections:");
+    if (ret == ESP_ERR_NOT_FOUND) {
+        // Carry on without the radar: HA then shows the fault, OTA keeps
+        // working and the watchdog in the main loop keeps trying to start it.
+        ESP_LOGE(TAG, "Radar does not answer. Check connections:");
         ESP_LOGE(TAG, "  LD2420 TX -> ESP32 GPIO%d (RX)", UART_RX_PIN);
         ESP_LOGE(TAG, "  LD2420 RX -> ESP32 GPIO%d (TX)", UART_TX_PIN);
         ESP_LOGE(TAG, "  LD2420 OT2 -> ESP32 GPIO%d", OT2_PIN);
         ESP_LOGE(TAG, "  LD2420 VCC -> 3.3V");
         ESP_LOGE(TAG, "  LD2420 GND -> GND");
+    } else if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to set up the radar UART (%s)", esp_err_to_name(ret));
+        restart_after_fatal_error();
         return;
     }
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_sensor_ready = true;
     xSemaphoreGive(s_state_mutex);
-    ESP_LOGI(TAG, "Sensor initialized successfully");
-    sync_ld_config_from_sensor();
-
-    // Read firmware version and publish (diagnostic)
-    {
-        char fw[48];
-        if (ld2420_read_firmware_version(s_sensor, fw, sizeof(fw)) == ESP_OK) {
-            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            snprintf(s_ld_fw_version, sizeof(s_ld_fw_version), "%.15s", fw);
-            xSemaphoreGive(s_state_mutex);
-            ESP_LOGI(TAG, "LD2420 FW: %s", fw);
-            ha_mqtt_publish_ld2420_fw_version(fw);
-        } else {
-            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            snprintf(s_ld_fw_version, sizeof(s_ld_fw_version), "%s", "?");
-            xSemaphoreGive(s_state_mutex);
-            ESP_LOGW(TAG, "Unable to read LD2420 firmware version");
-        }
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Sensor initialized successfully");
+        identify_radar();
     }
-    
+
     // Register callbacks
     ld2420_on_detection(s_sensor, onDetection);
     ld2420_on_state_change(s_sensor, onStateChange);
@@ -975,6 +1104,27 @@ void app_main(void) {
     while (1) {
         // Update sensor (checks for new UART data)
         ld2420_update(s_sensor);
+
+        // The state from the frames above is published before the radar is
+        // reported as online, so HA never shows an outdated state as current.
+        static int last_radar_online = -1;
+        bool radar_online = s_last_radar_frame_us > 0 &&
+                            (esp_timer_get_time() - s_last_radar_frame_us) <= RADAR_OFFLINE_US;
+        if ((int)radar_online != last_radar_online) {
+            last_radar_online = radar_online;
+            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            s_radar_online = radar_online;
+            xSemaphoreGive(s_state_mutex);
+            ha_mqtt_publish_radar_online(radar_online);
+        }
+
+        // Settings that could not be read at boot (radar silent or busy).
+        static int64_t last_identify_us = 0;
+        if (radar_online && !ld_config_valid() &&
+            (last_identify_us == 0 || esp_timer_get_time() - last_identify_us > RADAR_SYNC_RETRY_US)) {
+            last_identify_us = esp_timer_get_time();
+            identify_radar();
+        }
         
         // Check OT2 pin for simple detection (backup method)
         bool ot2_state = ld2420_check_ot2(OT2_PIN);
@@ -1003,11 +1153,11 @@ void app_main(void) {
                 }
             }
 
-            if (sensor_data.isValid && ota_update_pending_verify() && ha_mqtt_is_connected()) {
+            if (radar_online && ota_update_pending_verify() && ha_mqtt_is_connected()) {
                 ota_update_mark_valid();
             }
 
-            if (sensor_data.isValid) {
+            if (radar_online) {
                 // We're getting valid packets
                 ESP_LOGD(TAG, "Status: %s | Distance: %d cm | OT2: %s | MQTT Presence: %s",
                          sensor_data.state == LD2420_DETECTION_ACTIVE ? "DETECTING" : "IDLE",
@@ -1040,16 +1190,14 @@ void app_main(void) {
             static int radar_state = -1;  // -1 unknown, 0 ok, 1 silent
             int64_t now_us = esp_timer_get_time();
             int silent = ((now_us - s_last_radar_frame_us) > RADAR_SILENT_US) ? 1 : 0;
-            if (silent != radar_state) {
+            bool booting = !silent && s_last_radar_frame_us == 0;  // no verdict yet
+            if (!booting && silent != radar_state) {
                 if (silent) {
                     ESP_LOGW(TAG, "No radar data for %lld s",
                              (long long)((now_us - s_last_radar_frame_us) / 1000000LL));
                 } else if (radar_state == 1) {
                     ESP_LOGI(TAG, "Radar data is back");
                     last_recovery_us = 0;
-                    if (!ld_config_valid() && sync_ld_config_from_sensor() == ESP_OK) {
-                        ha_mqtt_publish_ld2420_config_states();
-                    }
                 }
                 radar_state = silent;
                 ha_mqtt_publish_radar_fault(silent);
@@ -1062,30 +1210,6 @@ void app_main(void) {
                     ESP_LOGW(TAG, "Radar recovery %s", rerr == ESP_OK ? "done" : esp_err_to_name(rerr));
                 }
             }
-        }
-
-        // Timeout-based clear: ensure presence clears even if no valid packets arrive
-        int64_t now = esp_timer_get_time();
-        bool do_clear = false;
-        int last_distance_local = -1;
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        if (s_current_presence) {
-            bool raw_presence_recent = s_raw_presence_active &&
-                                       s_last_raw_presence_time >= 0 &&
-                                       (now - s_last_raw_presence_time) <= RAW_PRESENCE_STALE_US;
-            int64_t elapsed = (s_last_presence_time >= 0)
-                                  ? (now - s_last_presence_time) / 1000000LL
-                                  : INT64_MAX;
-            if (!raw_presence_recent && elapsed >= s_presence_timeout_sec) {
-                s_current_presence = false;
-                last_distance_local = s_last_distance;
-                do_clear = true;
-            }
-        }
-        xSemaphoreGive(s_state_mutex);
-        if (do_clear) {
-            ESP_LOGI(TAG, "Presence timeout elapsed -> CLEAR");
-            ha_mqtt_publish_presence(false, last_distance_local >= 0 ? last_distance_local * 10 : -1);
         }
 
         // Small delay to prevent watchdog

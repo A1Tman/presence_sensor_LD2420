@@ -11,3 +11,4 @@ main/old_versions
 .devcontainer/
 .vscode/
 settings.local.json
+.claude/

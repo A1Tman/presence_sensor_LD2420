@@ -20,6 +20,7 @@
 #include <strings.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 /* ======================= Module state ======================= */
 static const char *TAG = "ha_mqtt";
@@ -108,6 +109,9 @@ static int  s_smooth_win = 5;
 static int  s_smooth_ring[SMOOTH_BUFFER_SIZE];
 static int  s_smooth_count = 0;
 static int  s_smooth_head = 0;
+// A target that keeps still sends no new samples; after this long the average
+// is replaced by the latest sample instead of lagging behind it.
+#define DISTANCE_SETTLE_US (2LL * 1000000LL)
 static int  s_zone_min_cm[ZONE_COUNT] = {0, 100, 200};  // Near, Mid, Far
 static int  s_zone_max_cm[ZONE_COUNT] = {99, 199, 400};
 static int  s_zone_last_on[ZONE_COUNT] = {0, 0, 0};
@@ -124,12 +128,17 @@ static bool s_restart_migration_done = false;
 /* Cached state for reconnect */
 static bool s_have_last = false;
 static bool s_last_present = false;
-static int  s_last_distance_mm = -1;
+static int  s_last_distance_mm = -1;    // latest raw sample of this visit
+static int  s_avg_distance_mm = -1;     // smoothed value shown in HA
+static int64_t s_last_sample_us = 0;
+static bool s_distance_settled = true;  // average equals the latest sample
 static bool s_have_ld2420_fw_version = false;
 static char s_last_ld2420_fw_version[64] = {0};
 static int64_t s_boot_epoch_s = 0;      // 0 = unknown (no wall clock yet)
 static int  s_radar_fault = -1;         // -1 unknown, 0 ok, 1 no data
 static char s_topic_radar_fault[96];
+static int  s_radar_online = -1;        // -1 no data yet, 0 silent, 1 streaming
+static char s_topic_radar_status[96];
 
 /* Uptime ticker */
 static int64_t s_last_diag_us = 0;
@@ -155,7 +164,7 @@ static mqtt_rx_assembly_t s_mqtt_rx = {0};
 #define APPLY_MIN_INTERVAL_US   (5LL  * 1000000LL)
 
 /* ======================= Utilities ======================= */
-static void pub(const char *topic, const char *payload, int qos, int retain);
+static void pub(const char *topic, const char *payload, int retain);
 
 static void mac_to_str(uint8_t mac[6], char out[18]) {
     snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -230,7 +239,7 @@ static void try_pub_disc(const char *topic, const char *payload, int len) {
         ESP_LOGW(TAG, "Discovery payload truncated, skipping %s", topic);
         return;
     }
-    pub(topic, payload, 1, 1);
+    pub(topic, payload, 1);
 }
 
 // suffix NULL/"" gives the bare device slug, e.g. binary_sensor.living_room_presence.
@@ -392,7 +401,7 @@ static void publish_zone_config_states(void) {
     for (int i = 0; i < ZONE_COUNT; ++i) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%d", maxs[i]);
-        pub(s_topic_cfg_zone_max_stat[i], buf, 1, 1);
+        pub(s_topic_cfg_zone_max_stat[i], buf, 1);
     }
 }
 
@@ -493,6 +502,7 @@ static void derive_ids_and_topics(void) {
     snprintf(s_topic_rssi, sizeof(s_topic_rssi), "%s/rssi", s_topic_base);
     snprintf(s_topic_boot_time, sizeof(s_topic_boot_time), "%s/last_restart", s_topic_base);
     snprintf(s_topic_radar_fault, sizeof(s_topic_radar_fault), "%s/radar_fault", s_topic_base);
+    snprintf(s_topic_radar_status, sizeof(s_topic_radar_status), "%s/radar/status", s_topic_base);
     snprintf(s_topic_fwver, sizeof(s_topic_fwver), "%s/ld2420/fw_version", s_topic_base);
     
     snprintf(s_topic_cfg_movement_thresh_stat, sizeof(s_topic_cfg_movement_thresh_stat), "%s/cfg/movement_threshold_cm", s_topic_base);
@@ -529,21 +539,6 @@ static void derive_ids_and_topics(void) {
 
 }
 
-static bool should_downgrade_publish_qos(const char *topic) {
-    if (!topic) {
-        return false;
-    }
-
-    size_t discovery_len = strlen(s_disc_prefix);
-    if (discovery_len > 0 &&
-        strncmp(topic, s_disc_prefix, discovery_len) == 0 &&
-        topic[discovery_len] == '/') {
-        return true;
-    }
-
-    return strstr(topic, "/cfg/") != NULL;
-}
-
 static void set_connected(bool connected) {
     bool lock_taken = false;
     if (s_publish_lock) {
@@ -573,10 +568,13 @@ static bool is_connected_snapshot(void) {
     return connected;
 }
 
-static void pub(const char *topic, const char *payload, int qos, int retain) {
+// Everything is sent with QoS 0. esp-mqtt keeps unconfirmed QoS 1 messages and
+// sends them again after a reconnect, behind the fresh states published by the
+// connect handler, so an old ON/OFF could replace the current one in HA. A lost
+// QoS 0 message is corrected by the connect handler or the periodic refresh.
+static void pub(const char *topic, const char *payload, int retain) {
     if (!s_client || !is_connected_snapshot()) return;
-    int effective_qos = should_downgrade_publish_qos(topic) ? 0 : qos;
-    int mid = esp_mqtt_client_publish(s_client, topic, payload, 0, effective_qos, retain);
+    int mid = esp_mqtt_client_publish(s_client, topic, payload, 0, 0, retain);
     if (mid < 0) ESP_LOGW(TAG, "Publish failed to %s", topic);
 }
 
@@ -585,6 +583,9 @@ static void pub(const char *topic, const char *payload, int qos, int retain) {
 static void json_escape(const char *in, char *out, size_t out_size);
 
 #define AVAIL_FIELDS "\"avty_t\":\"%s\",\"pl_avail\":\"online\",\"pl_not_avail\":\"offline\""
+
+// For values measured by the radar: also unavailable while the radar is silent.
+#define RADAR_AVAIL_FIELDS "\"availability\":[{\"topic\":\"%s\"},{\"topic\":\"%s\"}],\"availability_mode\":\"all\""
 
 static void discovery_topic(char *out, size_t out_size, const char *component, const char *object_id) {
     snprintf(out, out_size, "%s/%s/%s/%s/config", s_disc_prefix, component, s_devid, object_id);
@@ -621,7 +622,7 @@ static void publish_entity(const char *component, const char *object_id, const c
 static void clear_entity(const char *component, const char *object_id) {
     char topic[192];
     discovery_topic(topic, sizeof(topic), component, object_id);
-    pub(topic, "", 0, 1);
+    pub(topic, "", 1);
 }
 
 // Entities published by firmware before 2.5.0. Clearing their retained
@@ -797,15 +798,15 @@ static void publish_discovery_all(void) {
     publish_entity("binary_sensor", "presence", NULL, dev_block,
         "\"name\":\"Presence\",\"uniq_id\":\"%s_presence\",\"stat_t\":\"%s\","
         "\"dev_cla\":\"occupancy\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\","
-        "\"json_attr_t\":\"%s\"," AVAIL_FIELDS,
-        s_devid, s_topic_presence, s_topic_attrs, s_topic_status);
+        "\"json_attr_t\":\"%s\"," RADAR_AVAIL_FIELDS,
+        s_devid, s_topic_presence, s_topic_attrs, s_topic_status, s_topic_radar_status);
 
     if (s_cfg.distance_supported) {
         publish_entity("sensor", "distance", "distance", dev_block,
             "\"name\":\"Distance\",\"uniq_id\":\"%s_distance\",\"stat_t\":\"%s\","
             "\"dev_cla\":\"distance\",\"unit_of_meas\":\"cm\",\"stat_cla\":\"measurement\","
-            "\"sug_dsp_prc\":0,\"ic\":\"mdi:signal-distance-variant\"," AVAIL_FIELDS,
-            s_devid, s_topic_movement_distance, s_topic_status);
+            "\"sug_dsp_prc\":0,\"ic\":\"mdi:signal-distance-variant\"," RADAR_AVAIL_FIELDS,
+            s_devid, s_topic_movement_distance, s_topic_status, s_topic_radar_status);
     } else {
         clear_entity("sensor", "distance");
     }
@@ -815,8 +816,8 @@ static void publish_discovery_all(void) {
         snprintf(object_id, sizeof(object_id), "%s_zone", ZONE_KEYS[i]);
         publish_entity("binary_sensor", object_id, object_id, dev_block,
             "\"name\":\"%s zone\",\"uniq_id\":\"%s_%s\",\"stat_t\":\"%s\","
-            "\"dev_cla\":\"occupancy\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"," AVAIL_FIELDS,
-            ZONE_TITLES[i], s_devid, object_id, s_topic_zone_movement[i], s_topic_status);
+            "\"dev_cla\":\"occupancy\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"," RADAR_AVAIL_FIELDS,
+            ZONE_TITLES[i], s_devid, object_id, s_topic_zone_movement[i], s_topic_status, s_topic_radar_status);
     }
 
     /* Diagnostics */
@@ -912,11 +913,11 @@ static void log_mqtt_error_event(esp_mqtt_event_handle_t e) {
 }
 
 static void publish_birth_online(void) {
-    pub(s_topic_status, "online", 1, 1);
+    pub(s_topic_status, "online", 1);
 }
 
 // While a firmware download runs, telemetry is held back so the Wi-Fi link
-// is not shared with a stream of QoS1 presence/distance updates. The latest
+// is not shared with a stream of presence/distance updates. The latest
 // state is cached and republished if the install fails.
 static bool ota_download_active(void) {
     bool taken = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
@@ -925,7 +926,39 @@ static bool ota_download_active(void) {
     return active;
 }
 
-/* Periodic diagnostics: RSSI + availability heartbeat */
+static void publish_distance(int avg_mm) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.1f", avg_mm / 10.0f);
+    pub(s_topic_movement_distance, buf, 1);
+}
+
+// Publish the complete cached state: presence, distance and every zone. Nothing
+// is sent before the first radar reading, so HA never gets a made-up OFF.
+static void publish_state_snapshot(void) {
+    int zones[ZONE_COUNT];
+    bool taken = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
+    bool have = s_have_last;
+    bool present = s_last_present;
+    int avg_mm = s_avg_distance_mm;
+    memcpy(zones, s_zone_last_on, sizeof(zones));
+    if (taken) xSemaphoreGive(s_publish_lock);
+    if (!have) return;
+
+    pub(s_topic_presence, present ? "ON" : "OFF", 1);
+    if (avg_mm >= 0 && s_cfg.distance_supported) publish_distance(avg_mm);
+    for (int i = 0; i < ZONE_COUNT; ++i) {
+        pub(s_topic_zone_movement[i], zones[i] ? "ON" : "OFF", 1);
+    }
+}
+
+static void publish_radar_status(void) {
+    bool taken = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
+    bool online = s_radar_online == 1;
+    if (taken) xSemaphoreGive(s_publish_lock);
+    pub(s_topic_radar_status, online ? "online" : "offline", 1);
+}
+
+/* Periodic refresh: RSSI, all states and the availability heartbeat */
 static void publish_periodic_diag_if_due(void) {
     const int64_t now_us = esp_timer_get_time();
     const int64_t interval = 30000000LL; // 30 seconds
@@ -937,10 +970,12 @@ static void publish_periodic_diag_if_due(void) {
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         char rssi[16];
         snprintf(rssi, sizeof(rssi), "%d", ap.rssi);
-        pub(s_topic_rssi, rssi, 0, 0);
+        pub(s_topic_rssi, rssi, 0);
     }
 
-    pub(s_topic_status, "online", 1, 1);
+    publish_state_snapshot();
+    publish_radar_status();
+    pub(s_topic_status, "online", 1);
 }
 
 /* Attributes blob (mac, ip, etc.) */
@@ -973,7 +1008,7 @@ static void publish_attrs_once(void) {
     json_appendf(json, sizeof(json), &len, "\"hw_version\":\"%s\",", s_hw_version);
     json_appendf(json, sizeof(json), &len, "\"ip\":\"%s\"", ip_str);
     json_appendf(json, sizeof(json), &len, "}");
-    pub(s_topic_attrs, json, 0, 0);
+    pub(s_topic_attrs, json, 0);
 }
 
 // Gate g covers g*70 .. (g+1)*70 cm. HA sees metres with one decimal.
@@ -1007,7 +1042,7 @@ static void publish_sensitivity_state(void) {
     int level = s_cfg.get_sensitivity();
     const char *name = (level >= HA_MQTT_SENSITIVITY_LOW && level <= HA_MQTT_SENSITIVITY_HIGH)
                            ? SENSITIVITY_NAMES[level] : "Custom";
-    pub(s_topic_cfg_sens_stat, name, 1, 1);
+    pub(s_topic_cfg_sens_stat, name, 1);
 }
 
 static void publish_ld2420_config_states(void) {
@@ -1019,15 +1054,15 @@ static void publish_ld2420_config_states(void) {
 
     if (s_cfg.get_ld_min_gate && s_cfg.set_ld_min_gate) {
         format_decimetres(buf, sizeof(buf), s_cfg.get_ld_min_gate() * GATE_DEPTH_CM / 10);
-        pub(s_topic_cfg_ld_min_stat, buf, 1, 1);
+        pub(s_topic_cfg_ld_min_stat, buf, 1);
     }
     if (s_cfg.get_ld_max_gate && s_cfg.set_ld_max_gate) {
         format_decimetres(buf, sizeof(buf), (s_cfg.get_ld_max_gate() + 1) * GATE_DEPTH_CM / 10);
-        pub(s_topic_cfg_ld_max_stat, buf, 1, 1);
+        pub(s_topic_cfg_ld_max_stat, buf, 1);
     }
     if (s_cfg.get_ld_delay_s && s_cfg.set_ld_delay_s) {
         snprintf(buf, sizeof(buf), "%d", s_cfg.get_ld_delay_s());
-        pub(s_topic_cfg_ld_delay_stat, buf, 1, 1);
+        pub(s_topic_cfg_ld_delay_stat, buf, 1);
     }
     publish_sensitivity_state();
 }
@@ -1056,7 +1091,7 @@ static void publish_radar_fault(void) {
     int fault = s_radar_fault;
     if (taken) xSemaphoreGive(s_publish_lock);
     if (fault < 0) return;
-    pub(s_topic_radar_fault, fault ? "ON" : "OFF", 1, 1);
+    pub(s_topic_radar_fault, fault ? "ON" : "OFF", 1);
 }
 
 static void publish_boot_time(void) {
@@ -1068,7 +1103,7 @@ static void publish_boot_time(void) {
 
     char iso[32];
     format_iso8601_utc(epoch, iso, sizeof(iso));
-    pub(s_topic_boot_time, iso, 1, 1);
+    pub(s_topic_boot_time, iso, 1);
 }
 
 /* ======================= Firmware update ======================= */
@@ -1134,7 +1169,7 @@ static void publish_ota_state(void) {
         ESP_LOGW(TAG, "OTA state payload truncated");
         return;
     }
-    pub(s_topic_ota_state, json, 1, 1);
+    pub(s_topic_ota_state, json, 1);
 }
 
 static bool is_hex_string(const char *s, size_t want_len) {
@@ -1263,7 +1298,6 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                      e ? e->session_present : 0);
             
             publish_discovery_all();
-            publish_birth_online();
             publish_attrs_once();
             
             if (s_cfg.command_topics_enabled) {
@@ -1271,14 +1305,14 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                 if (s_cfg.get_distance_thresh_cm && s_cfg.set_distance_thresh_cm) {
                     esp_mqtt_client_subscribe(s_client, s_topic_cfg_movement_thresh_cmd, 1);
                     char buf[16]; snprintf(buf, sizeof(buf), "%d", s_cfg.get_distance_thresh_cm());
-                    pub(s_topic_cfg_movement_thresh_stat, buf, 1, 1);
+                    pub(s_topic_cfg_movement_thresh_stat, buf, 1);
                 }
                 if (s_cfg.get_hold_on_ms && s_cfg.set_hold_on_ms) {
                     esp_mqtt_client_subscribe(s_client, s_topic_cfg_presence_timeout_cmd, 1);
                     char buf[16];
                     // Convert milliseconds to seconds for display
                     snprintf(buf, sizeof(buf), "%d", s_cfg.get_hold_on_ms() / 1000);
-                    pub(s_topic_cfg_presence_timeout_stat, buf, 1, 1);
+                    pub(s_topic_cfg_presence_timeout_stat, buf, 1);
                 }
 
                 /* Subscribe LD2420 tuning commands and publish initial states */
@@ -1322,27 +1356,14 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                 publish_zone_config_states();
                 esp_mqtt_client_subscribe(s_client, s_topic_cfg_smooth_cmd, 1);
                 char v[8]; snprintf(v, sizeof(v), "%d", s_smooth_win);
-                pub(s_topic_cfg_smooth_stat, v, 1, 1);
+                pub(s_topic_cfg_smooth_stat, v, 1);
             } else {
                 ESP_LOGW(TAG, "MQTT command topics disabled; publishing telemetry only");
             }
             
-        /* Re-send last presence state */
-            bool cached_have = s_have_last;
-            bool cached_present = s_last_present;
-            int cached_distance = s_last_distance_mm;
-            if (s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE) {
-                cached_have = s_have_last;
-                cached_present = s_last_present;
-                cached_distance = s_last_distance_mm;
-                xSemaphoreGive(s_publish_lock);
-            }
-            if (cached_have) {
-                ha_mqtt_publish_presence(cached_present, cached_distance);
-            } else {
-                // Publish a baseline OFF state to avoid HA showing 'unknown'
-                ha_mqtt_publish_presence(false, -1);
-            }
+            /* Current states first, availability last, so HA never shows an
+             * old retained state as current. */
+            publish_state_snapshot();
 
             char fw_buf[sizeof(s_last_ld2420_fw_version)] = {0};
             bool publish_fw = false;
@@ -1363,6 +1384,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             }
             publish_boot_time();
             publish_radar_fault();
+            publish_radar_status();
+            publish_birth_online();
             break;
 
         case MQTT_EVENT_DISCONNECTED:
@@ -1420,7 +1443,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         s_cfg.set_distance_thresh_cm(v);
                         char buf[16]; 
                         snprintf(buf, sizeof(buf), "%d", v); 
-                        pub(s_topic_cfg_movement_thresh_stat, buf, 1, 1);
+                        pub(s_topic_cfg_movement_thresh_stat, buf, 1);
                         ESP_LOGI(TAG, "Set movement threshold: %d cm", v);
                     } else {
                         ESP_LOGW(TAG, "Invalid movement threshold value");
@@ -1437,7 +1460,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         s_cfg.set_hold_on_ms(v * 1000);
                         char buf[16]; 
                         snprintf(buf, sizeof(buf), "%d", v); // Keep as seconds for HA
-                        pub(s_topic_cfg_presence_timeout_stat, buf, 1, 1);
+                        pub(s_topic_cfg_presence_timeout_stat, buf, 1);
                         ESP_LOGI(TAG, "Set presence timeout: %d sec", v);
                     } else {
                         ESP_LOGW(TAG, "Invalid presence timeout value");
@@ -1527,7 +1550,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         if (s_cfg.save_setting) s_cfg.save_setting("smoothing", v);
                         char buf[16];
                         snprintf(buf, sizeof(buf), "%d", v);
-                        pub(s_topic_cfg_smooth_stat, buf, 1, 1);
+                        pub(s_topic_cfg_smooth_stat, buf, 1);
                         ESP_LOGI(TAG, "Set smoothing window: %d", v);
                     } else {
                         ESP_LOGW(TAG, "Invalid smoothing window value");
@@ -1543,7 +1566,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         } else {
                             s_last_restart_us = now;
                             ESP_LOGW(TAG, "MQTT restart requested");
-                            pub(s_topic_status, "offline", 1, 1);
+                            pub(s_topic_status, "offline", 1);
                             vTaskDelay(pdMS_TO_TICKS(100));
                             esp_restart();
                         }
@@ -1627,6 +1650,9 @@ void ha_mqtt_init(const ha_mqtt_cfg_t *cfg) {
     s_have_last = false;
     s_last_present = false;
     s_last_distance_mm = -1;
+    s_avg_distance_mm = -1;
+    s_distance_settled = true;
+    s_radar_online = -1;
 }
 
 void ha_mqtt_start(void) {
@@ -1708,95 +1734,84 @@ void ha_mqtt_reconnect_if_disconnected(void) {
     }
 }
 
+// Update the cached state. Caller holds s_publish_lock. zone_updates[i] is set
+// to the new state of each zone that changed, -1 otherwise.
+static void update_state_locked(bool present, int distance_mm, bool settle,
+                                int zone_updates[ZONE_COUNT]) {
+    bool new_visit = present && !(s_have_last && s_last_present);
+    s_have_last = true;
+    s_last_present = present;
+
+    if (new_visit) {
+        // Do not average with distances from the previous visit.
+        s_smooth_count = 0;
+        s_avg_distance_mm = -1;
+        s_last_distance_mm = -1;
+        s_distance_settled = true;
+    }
+    if (present && distance_mm >= 0 && s_cfg.distance_supported) {
+        if (settle) s_smooth_count = 0;
+        // s_smooth_win is bounded to [1, 10] at its only setters.
+        s_smooth_ring[s_smooth_head] = distance_mm;
+        s_smooth_head = (s_smooth_head + 1) % SMOOTH_BUFFER_SIZE;
+        if (s_smooth_count < s_smooth_win) s_smooth_count++;
+
+        int count = (s_smooth_count < s_smooth_win) ? s_smooth_count : s_smooth_win;
+        int sum = 0;
+        for (int i = 0; i < count; i++) {
+            sum += s_smooth_ring[(s_smooth_head - 1 - i + SMOOTH_BUFFER_SIZE) % SMOOTH_BUFFER_SIZE];
+        }
+        s_avg_distance_mm = sum / count;
+        s_last_distance_mm = distance_mm;
+        s_last_sample_us = esp_timer_get_time();
+        s_distance_settled = s_avg_distance_mm == distance_mm;
+    }
+
+    int cur_cm = (s_avg_distance_mm + 5) / 10;
+    for (int i = 0; i < ZONE_COUNT; ++i) {
+        int on = present && s_avg_distance_mm >= 0 &&
+                 cur_cm >= s_zone_min_cm[i] && cur_cm <= s_zone_max_cm[i];
+        zone_updates[i] = (on != s_zone_last_on[i]) ? on : -1;
+        s_zone_last_on[i] = on;
+    }
+}
+
+static void publish_zone_updates(const int zone_updates[ZONE_COUNT]) {
+    for (int i = 0; i < ZONE_COUNT; ++i) {
+        if (zone_updates[i] != -1) pub(s_topic_zone_movement[i], zone_updates[i] ? "ON" : "OFF", 1);
+    }
+}
+
 void ha_mqtt_publish_presence(bool present, int distance_mm) {
-    bool publish_distance = false;
-    int avg_mm_snapshot = -1;
-    int zone_updates[3] = { -1, -1, -1 };
-
-    bool lock_taken = false;
-    if (s_publish_lock) {
-        lock_taken = xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
-    }
-
-    if (!s_publish_lock || lock_taken) {
-        // Cache last known state for reconnect scenarios
-        s_have_last = true;
-        s_last_present = present;
-        s_last_distance_mm = distance_mm;
-
-        if (distance_mm >= 0 && s_cfg.distance_supported) {
-            // s_smooth_win is bounded to [1, 10] at the only setter via
-            // safe_atoi range check; no runtime clamp needed here.
-
-            s_smooth_ring[s_smooth_head] = distance_mm;
-            s_smooth_head = (s_smooth_head + 1) % SMOOTH_BUFFER_SIZE;
-            if (s_smooth_count < s_smooth_win) s_smooth_count++;
-
-            int count = (s_smooth_count < s_smooth_win) ? s_smooth_count : s_smooth_win;
-            int sum = 0;
-            for (int i = 0; i < count; i++) {
-                int idx = (s_smooth_head - 1 - i + SMOOTH_BUFFER_SIZE) % SMOOTH_BUFFER_SIZE;
-                sum += s_smooth_ring[idx];
-            }
-            avg_mm_snapshot = (count ? sum / count : distance_mm);
-            publish_distance = true;
-
-            if (present) {
-                int cur_cm = (avg_mm_snapshot + 5) / 10;
-                for (int i = 0; i < ZONE_COUNT; ++i) {
-                    int on = (cur_cm >= s_zone_min_cm[i] && cur_cm <= s_zone_max_cm[i]) ? 1 : 0;
-                    if (on != s_zone_last_on[i]) {
-                        s_zone_last_on[i] = on;
-                        zone_updates[i] = on;
-                    }
-                }
-            } else {
-                for (int i = 0; i < ZONE_COUNT; ++i) {
-                    if (s_zone_last_on[i]) {
-                        s_zone_last_on[i] = 0;
-                        zone_updates[i] = 0;
-                    }
-                }
-            }
-        } else if (!present) {
-            for (int i = 0; i < ZONE_COUNT; ++i) {
-                if (s_zone_last_on[i]) {
-                    s_zone_last_on[i] = 0;
-                    zone_updates[i] = 0;
-                }
-            }
-        }
-
-        if (lock_taken) {
-            xSemaphoreGive(s_publish_lock);
-        }
-    } else {
-        // Mutex unavailable: still keep cached state coherent
-        s_have_last = true;
-        s_last_present = present;
-        s_last_distance_mm = distance_mm;
-    }
+    int zone_updates[ZONE_COUNT];
+    bool taken = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
+    update_state_locked(present, distance_mm, false, zone_updates);
+    int avg_mm = s_avg_distance_mm;
+    if (taken) xSemaphoreGive(s_publish_lock);
 
     if (!is_connected_snapshot() || ota_download_active()) return;
 
     // Retain presence so HA keeps state across restarts
-    pub(s_topic_presence, present ? "ON" : "OFF", 1, 1);
-    pub(s_topic_status, "online", 1, 1);
-
-    if (publish_distance && avg_mm_snapshot >= 0) {
-        char buf[16];
-        float cm = avg_mm_snapshot / 10.0f;
-        snprintf(buf, sizeof(buf), "%.1f", cm);
-        pub(s_topic_movement_distance, buf, 1, 1);
-    }
-
-    for (int i = 0; i < ZONE_COUNT; ++i) {
-        if (zone_updates[i] != -1) {
-            pub(s_topic_zone_movement[i], zone_updates[i] ? "ON" : "OFF", 1, 1);
-        }
-    }
+    pub(s_topic_presence, present ? "ON" : "OFF", 1);
+    if (present && distance_mm >= 0 && avg_mm >= 0) publish_distance(avg_mm);
+    publish_zone_updates(zone_updates);
 
     publish_periodic_diag_if_due();
+}
+
+// Let the shown distance catch up with a target that has stopped moving.
+static void settle_distance_if_due(void) {
+    int zone_updates[ZONE_COUNT];
+    bool taken = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
+    bool due = s_last_present && !s_distance_settled &&
+               esp_timer_get_time() - s_last_sample_us >= DISTANCE_SETTLE_US;
+    if (due) update_state_locked(true, s_last_distance_mm, true, zone_updates);
+    int avg_mm = s_avg_distance_mm;
+    if (taken) xSemaphoreGive(s_publish_lock);
+
+    if (!due || !is_connected_snapshot() || ota_download_active()) return;
+    publish_distance(avg_mm);
+    publish_zone_updates(zone_updates);
 }
 
 void ha_mqtt_publish_rssi_now(void) {
@@ -1845,7 +1860,7 @@ void ha_mqtt_publish_ld2420_fw_version(const char *version) {
     if (!is_connected_snapshot()) return;
 
     const char *to_send = (s_have_ld2420_fw_version && s_last_ld2420_fw_version[0]) ? s_last_ld2420_fw_version : incoming;
-    pub(s_topic_fwver, to_send, 1, 1);
+    pub(s_topic_fwver, to_send, 1);
 }
 
 void ha_mqtt_publish_ota_progress(int percent) {
@@ -1876,15 +1891,10 @@ void ha_mqtt_publish_ota_result(bool ok, const char *message) {
     publish_ota_state();
     if (ok) {
         // Restart follows; mark offline now instead of waiting for the LWT.
-        pub(s_topic_status, "offline", 1, 1);
+        pub(s_topic_status, "offline", 1);
     } else {
         // Telemetry was paused during the download: catch HA up.
-        bool have, present;
-        int distance;
-        bool t2 = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
-        have = s_have_last; present = s_last_present; distance = s_last_distance_mm;
-        if (t2) xSemaphoreGive(s_publish_lock);
-        if (have) ha_mqtt_publish_presence(present, distance);
+        publish_state_snapshot();
     }
 }
 
@@ -1902,7 +1912,17 @@ void ha_mqtt_publish_radar_fault(bool fault) {
     if (is_connected_snapshot()) publish_radar_fault();
 }
 
+void ha_mqtt_publish_radar_online(bool online) {
+    bool taken = s_publish_lock && xSemaphoreTake(s_publish_lock, portMAX_DELAY) == pdTRUE;
+    s_radar_online = online ? 1 : 0;
+    if (taken) xSemaphoreGive(s_publish_lock);
+    if (!is_connected_snapshot()) return;
+    if (online) publish_state_snapshot();  // current state before HA shows it again
+    publish_radar_status();
+}
+
 void ha_mqtt_tick(void) {
+    settle_distance_if_due();
     if (is_connected_snapshot()) publish_periodic_diag_if_due();
 }
 

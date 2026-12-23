@@ -17,7 +17,9 @@
 - [x] Keep ESP application firmware and LD2420 module firmware explicitly separate in MQTT naming.
 - [x] Wire `HA_DISCOVERY_PREFIX` from `config/secrets.h` into `ha_mqtt_cfg_t`.
 - [x] Add host tests for MQTT discovery, command gating, reconnect republish, and LD2420 frame parsing.
-- [ ] Add focused tests for main presence state transitions and zone normalization edge cases.
+- [x] Add focused tests for main presence state transitions (`tests/firmware_host_test.c`).
+- [ ] Add focused tests for zone normalization edge cases.
+- [ ] Clear the pending OTA release at once when the retained manifest is removed (now only after the next reconnect).
 
 ## Review Workflow
 

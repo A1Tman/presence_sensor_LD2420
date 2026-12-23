@@ -21,3 +21,7 @@ typedef struct {
 
 esp_err_t gpio_config(const gpio_config_t *config);
 int gpio_get_level(gpio_num_t gpio_num);
+
+#define GPIO_NUM_4 4
+#define GPIO_NUM_7 7
+#define GPIO_NUM_10 10

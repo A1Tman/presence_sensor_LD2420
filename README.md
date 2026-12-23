@@ -1,6 +1,6 @@
 # LD2420 Presence Sensor (ESP32‑C3, ESP‑IDF)
 
-Small ESP‑IDF firmware for the HLK‑LD2420 24 GHz radar. It publishes presence and distance to MQTT with Home Assistant auto‑discovery, exposes tuning sliders, and supports “Apply Config”, “Restart”, and “Resend Discovery” buttons. Optional MQTTS with broker CA validation is built‑in.
+Small ESP‑IDF firmware for the HLK‑LD2420 24 GHz radar. It publishes presence and distance to MQTT with Home Assistant auto‑discovery, lets you tune the radar from Home Assistant, and installs signed updates over the air. MQTTS with broker CA validation is built in.
 
 ## Wiring
 
@@ -38,7 +38,11 @@ Never attach built firmware to GitHub releases: OTA goes through `tools/ota_rele
 
 ## Tests
 
-Fast host-side harness tests cover MQTT discovery/command behavior and LD2420 command-frame parsing:
+Host-side tests (they need `gcc` on the PATH and an ESP-IDF checkout, but no hardware):
+
+- `tests/ha_mqtt_host_test.c`: MQTT discovery and command behavior
+- `tests/ld2420_host_test.c`: LD2420 command-frame parsing
+- `tests/firmware_host_test.c`: the complete firmware logic (`main.c`, `ha_mqtt.c`, `ld2420.c`) against a simulated radar, broker and clock, for example a silent radar, a lost connection or a rejected setting
 
 ```
 powershell -ExecutionPolicy Bypass -File tests\run_host_tests.ps1
@@ -48,13 +52,24 @@ powershell -ExecutionPolicy Bypass -File tests\run_host_tests.ps1
 
 This firmware publishes HA discovery. After boot you’ll see a device with:
 
-- `binary_sensor`: Presence
-- `sensor`: Distance (cm), Wi‑Fi Signal (dBm), Uptime (s), LD2420 Firmware (diagnostic)
-- `binary_sensor`: Movement zones (Near/Mid/Far)
-- `number` (config): Movement Threshold (cm), Presence Hold (s)
-- `number` (LD2420): Min/Max Gate, Response Delay (ms), Trigger Level, Tracking Level
-- `button`: Apply Config (config), Restart (diagnostic), Resend Discovery (diagnostic)
-- `update` (config): Firmware - shows "Update available" and installs OTA releases
+- `binary_sensor`: Presence, Near/Mid/Far zone
+- `sensor`: Distance (cm)
+- Settings: Sensitivity, Detection range (m), Ignore closer than (m), Presence timeout (s), Near/Mid/Far zone ends at (cm), Radar hold time (s), Movement threshold (cm), Distance smoothing
+- Diagnostics: Radar (problem), Radar firmware, Signal (dBm), Last restart
+- `button`: Restart, Resend discovery
+- `update`: Firmware - shows "Update available" and installs OTA releases
+
+Some of the rarely used entities are disabled by default.
+
+### When the radar or the connection fails
+
+- **Radar silent for 10 s**: presence, distance and zones become *unavailable*. The firmware never reports "nobody" without the radar saying so. After 30 s the Radar entity reports a problem and the firmware starts trying to restart the radar.
+- **Radar back**: the room must be seen empty for the full presence timeout before presence turns off.
+- **No radar at power-up**: Wi‑Fi, MQTT and OTA work as usual; the radar is picked up as soon as it answers.
+- **Connection lost**: after reconnecting, the current state is sent, and the full state is repeated every 30 s. State messages use QoS 0 on purpose: with QoS 1 the MQTT client resends old, unconfirmed messages after a reconnect, which could replace the current state.
+- **Setting not accepted by the radar**: it is tried 3 times. If that fails, Home Assistant shows the radar’s real setting again.
+
+Distance is reported up to the radar’s full range (11.2 m). Lower *Detection range* to the distance to the far wall: 24 GHz radar can see through light walls and doors.
 
 The onboard 72x40 OLED mirrors key local state without needing Home Assistant:
 
@@ -62,7 +77,7 @@ The onboard 72x40 OLED mirrors key local state without needing Home Assistant:
 - Page 2: LD2420 min/max gate, delay, trigger, tracking, LD2420 firmware
 - Fault override: radar init/no-data, Wi‑Fi down, or MQTT waiting
 
-Buttons only act on press and are rate‑limited. “Apply Config” writes your staged LD2420 values over UART in command mode.
+Changed settings are written to the radar automatically after 2 s. Restart is rate‑limited.
 
 ## MQTT Topics (overview)
 
@@ -70,8 +85,9 @@ Base topic: `presence/<device-id>`
 
 - State: `/presence` (`ON`/`OFF`)
 - Distance: `/movement_distance_cm` (float cm)
-- Availability: `/status` (`online` retained, `offline` LWT)
-- RSSI: `/rssi`, Uptime: `/uptime_s`
+- Availability: `/status` (`online` retained, `offline` LWT) for the device, `/radar/status` (`online`/`offline`) for the radar. Presence, distance and zones need both to be `online`.
+- Radar problem: `/radar_fault` (`ON`/`OFF`)
+- RSSI: `/rssi`, last restart: `/last_restart`
 - Zones: `/movement/near_range`, `/mid_range`, `/far_range` (`ON`/`OFF`)
 - Numbers publish retained states under `/cfg/...` and receive commands under `/cmd/...`
 - OTA: state `/ota/state` (JSON for the HA update entity); retained manifest in `/cmd/ota/manifest`; install command `/cmd/ota/install`
@@ -132,7 +148,7 @@ Upload (“energy”) data:
 
 - TLS: define a CA PEM in `config/secrets.h`; the client switches to `mqtts://` with server validation.
 - Credentials: provisioned into the `creds` partition (see *Credentials*), never compiled into firmware. Command entities are enabled only when `mqtt_user` is provisioned, unless `MQTT_ALLOW_ANONYMOUS_COMMANDS` is explicitly set to `1`. The partition is not encrypted, so anyone with physical access to the board can read it.
-- Safety: Apply/Restart are press‑only and rate‑limited. Use broker ACLs so each device/user can publish only to the intended `presence/<device-id>/cmd/...` topics.
+- Safety: buttons are press‑only and Restart is rate‑limited. Use broker ACLs so each device/user can publish only to the intended `presence/<device-id>/cmd/...` topics.
 
 ## Files
 

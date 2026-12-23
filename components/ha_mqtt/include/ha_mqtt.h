@@ -103,7 +103,7 @@ typedef struct {
     void (*ld2420_handle_cmd)(const char *payload, int len);
 } ha_mqtt_cfg_t;
 
-/** Initialize (does not connect yet). Safe to call once at boot. */
+/** Initialize (does not connect yet). Call once at boot, before publishing any state. */
 void ha_mqtt_init(const ha_mqtt_cfg_t *cfg);
 
 /** Start MQTT client. Call after Wi-Fi is up (e.g. on IP_EVENT_STA_GOT_IP). */
@@ -123,7 +123,11 @@ void ha_mqtt_stop(void);
 /** True if the MQTT client is currently connected. */
 bool ha_mqtt_is_connected(void);
 
-/** Publish presence + optional distance (mm). distance_mm < 0 if unknown. */
+/**
+ * Publish presence + optional distance (mm). distance_mm < 0 if unknown.
+ * Call once with the first radar reading and then on changes; the state is
+ * cached and republished on reconnect and every 30 s.
+ */
 void ha_mqtt_publish_presence(bool present, int distance_mm);
 
 /** Optionally publish RSSI immediately (otherwise it is sent periodically). */
@@ -171,8 +175,15 @@ void ha_mqtt_publish_sensitivity_state(void);
 void ha_mqtt_publish_radar_fault(bool fault);
 
 /**
- * Call regularly from the main loop: sends the Wi-Fi signal and the
- * availability heartbeat even when the radar produces no data.
+ * Whether the radar is sending data. While it is not, HA shows presence,
+ * distance and zones as unavailable instead of an outdated or false state.
+ * Treated as "not sending" until the first call.
+ */
+void ha_mqtt_publish_radar_online(bool online);
+
+/**
+ * Call regularly from the main loop: refreshes all states, the Wi-Fi signal
+ * and the availability heartbeat even when the radar produces no data.
  */
 void ha_mqtt_tick(void);
 

@@ -13,6 +13,7 @@
 static const char *TAG = "LD2420_LIB";
 #define BUF_SIZE (256)
 #define PACKET_DATA_SIZE 35  // Energy mode data size (not including header/footer)
+#define RADAR_BOOT_MS 2000   // time the radar needs to start
 
 #define CMD_READ_ABD_PARAM 0x0008
 #define CMD_MIN_GATE_REG   0x0000
@@ -120,8 +121,14 @@ static esp_err_t read_ack(ld2420_t* sensor, int timeout_ms) {
     size_t have = 0;
     TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 0);
     bool wait_forever = timeout_ms <= 0;
+    bool expired = false;
 
     while (true) {
+        // Also checked while data keeps coming in, so a radar that streams but
+        // never answers cannot block the caller.
+        if (expired) {
+            return ESP_ERR_TIMEOUT;
+        }
         if (have >= sizeof(rx)) {
             return ESP_ERR_INVALID_SIZE;
         }
@@ -130,11 +137,9 @@ static esp_err_t read_ack(ld2420_t* sensor, int timeout_ms) {
         int chunk = uart_read_bytes(sensor->uart_port, rx + have, max_read, pdMS_TO_TICKS(20));
         if (chunk > 0) {
             have += (size_t)chunk;
-        } else if (!wait_forever) {
-            TickType_t now = xTaskGetTickCount();
-            if ((int32_t)(deadline - now) <= 0) {
-                return ESP_ERR_TIMEOUT;
-            }
+        }
+        if (!wait_forever && (int32_t)(deadline - xTaskGetTickCount()) <= 0) {
+            expired = true;  // what has arrived is still parsed once
         }
 
         size_t header_idx = have;
@@ -210,8 +215,14 @@ static esp_err_t read_response(ld2420_t* sensor, uint8_t *rx, size_t rx_size, in
     size_t have = 0;
     TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 0);
     bool wait_forever = timeout_ms <= 0;
+    bool expired = false;
 
     while (true) {
+        // Also checked while data keeps coming in, so a radar that streams but
+        // never answers cannot block the caller.
+        if (expired) {
+            return ESP_ERR_TIMEOUT;
+        }
         if (have >= rx_size) {
             return ESP_ERR_INVALID_SIZE;
         }
@@ -219,11 +230,9 @@ static esp_err_t read_response(ld2420_t* sensor, uint8_t *rx, size_t rx_size, in
         int chunk = uart_read_bytes(sensor->uart_port, rx + have, rx_size - have, pdMS_TO_TICKS(20));
         if (chunk > 0) {
             have += (size_t)chunk;
-        } else if (!wait_forever) {
-            TickType_t now = xTaskGetTickCount();
-            if ((int32_t)(deadline - now) <= 0) {
-                return ESP_ERR_TIMEOUT;
-            }
+        }
+        if (!wait_forever && (int32_t)(deadline - xTaskGetTickCount()) <= 0) {
+            expired = true;  // what has arrived is still parsed once
         }
 
         size_t header_idx = have;
@@ -866,9 +875,15 @@ esp_err_t ld2420_begin(ld2420_t* sensor, uart_port_t uart_port, gpio_num_t tx_pi
 
     err = ensure_energy_mode(sensor);
     if (err != ESP_OK) {
-        goto fail;
+        // After a power cut the radar can still be booting: try once more.
+        ESP_LOGW(TAG, "Radar not ready (%s), retrying", esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(RADAR_BOOT_MS));
+        uart_flush(uart_port);
+        err = ensure_energy_mode(sensor);
     }
-    return ESP_OK;
+    // Keep the UART open either way so ld2420_update()/ld2420_recover() can
+    // pick the radar up later.
+    return err == ESP_OK ? ESP_OK : ESP_ERR_NOT_FOUND;
 
 fail:
     if (driver_installed_here) {
@@ -893,7 +908,7 @@ esp_err_t ld2420_recover(ld2420_t* sensor) {
     } else {
         ESP_LOGW(TAG, "Radar does not answer commands");
     }
-    vTaskDelay(pdMS_TO_TICKS(2000));  // radar boot time
+    vTaskDelay(pdMS_TO_TICKS(RADAR_BOOT_MS));
     uart_flush(sensor->uart_port);
     return ensure_energy_mode(sensor);
 }
@@ -904,7 +919,7 @@ esp_err_t ld2420_begin_with_ot2(ld2420_t* sensor, uart_port_t uart_port, gpio_nu
     // First initialize UART
     esp_err_t ret = ld2420_begin(sensor, uart_port, tx_pin, rx_pin, baud_rate);
     
-    if (ret == ESP_OK && ot2_pin != GPIO_NUM_NC) {
+    if ((ret == ESP_OK || ret == ESP_ERR_NOT_FOUND) && ot2_pin != GPIO_NUM_NC) {
         // Configure OT2 pin as input with pull-down
         gpio_config_t io_conf = {
             .intr_type = GPIO_INTR_DISABLE,
