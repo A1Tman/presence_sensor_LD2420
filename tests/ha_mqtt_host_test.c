@@ -35,7 +35,6 @@ static int g_subscribe_count;
 static int64_t g_now_us = 100000000LL;
 static int g_restart_called;
 static int g_apply_called;
-static int g_movement_threshold = 5;
 static int g_hold_on_ms = 30000;
 static int g_ld_min_gate = 0;
 static int g_ld_max_gate = 12;
@@ -101,8 +100,6 @@ static bool subscribed_to(const char *topic_needle) {
     return false;
 }
 
-static int get_movement_threshold(void) { return g_movement_threshold; }
-static void set_movement_threshold(int value) { g_movement_threshold = value; }
 static int get_hold_on_ms(void) { return g_hold_on_ms; }
 static void set_hold_on_ms(int value) { g_hold_on_ms = value; }
 static int get_ld_min_gate(void) { return g_ld_min_gate; }
@@ -306,8 +303,6 @@ static ha_mqtt_cfg_t base_config(bool commands_enabled) {
         .discovery_prefix = "homeassistant",
         .distance_supported = true,
         .command_topics_enabled = commands_enabled,
-        .get_distance_thresh_cm = get_movement_threshold,
-        .set_distance_thresh_cm = set_movement_threshold,
         .get_hold_on_ms = get_hold_on_ms,
         .set_hold_on_ms = set_hold_on_ms,
         .get_ld_min_gate = get_ld_min_gate,
@@ -349,7 +344,7 @@ static void emit_data_ex(const char *topic, const char *payload, int retain) {
     esp_mqtt_event_t event = {
         .topic = topic,
         .topic_len = (int)strlen(topic),
-        .data = payload,
+        .data = payload[0] ? payload : NULL,  // as esp-mqtt does for an empty payload
         .data_len = (int)strlen(payload),
         .total_data_len = (int)strlen(payload),
         .current_data_offset = 0,
@@ -374,7 +369,7 @@ static void test_discovery_without_command_topics(void) {
     assert(topic_contains("sensor/presence-bacad4/radar_firmware/config"));
     assert(payload_contains_for_topic("sensor/presence-bacad4/radar_firmware/config", "\"name\":\"Radar firmware\""));
     assert(payload_contains_for_topic("presence-bacad4/attributes", "\"sw_version\":\"9.8.7\""));
-    assert(!payload_contains_for_topic("number/presence-bacad4/movement_threshold/config", "\"cmd_t\""));
+    assert(!payload_contains_for_topic("number/presence-bacad4/presence_timeout/config", "\"cmd_t\""));
     assert(!payload_contains_for_topic("select/presence-bacad4/sensitivity/config", "\"cmd_t\""));
     assert(!subscribed_to("/cmd/"));
 
@@ -385,11 +380,11 @@ static void test_discovery_with_command_topics(void) {
     reset_component(true);
     emit_connected();
 
-    assert(payload_contains_for_topic("number/presence-bacad4/movement_threshold/config", "\"cmd_t\""));
+    assert(payload_contains_for_topic("number/presence-bacad4/presence_timeout/config", "\"cmd_t\""));
     // The Apply Config button is gone: its old discovery config is cleared.
     const char *apply_disc = last_payload_for_topic("button/presence-bacad4/apply_config/config");
     assert(apply_disc && apply_disc[0] == '\0');
-    assert(subscribed_to("/cmd/movement_threshold_cm"));
+    assert(subscribed_to("/cmd/presence_timeout_sec"));
     assert(subscribed_to("/cmd/apply_config"));
     assert(payload_contains_for_topic("binary_sensor/presence-bacad4/presence/config",
                                       "\"hw\":\"ESP32-C3 rev v0.4\""));
@@ -417,19 +412,25 @@ static void test_reconnect_republishes_cached_state(void) {
 static void test_command_validation_and_gating(void) {
     reset_component(false);
     emit_connected();
-    emit_data("presence/presence-bacad4/cmd/movement_threshold_cm", "12");
-    assert(g_movement_threshold == 5);
+    emit_data("presence/presence-bacad4/cmd/presence_timeout_sec", "120");
+    assert(g_hold_on_ms == 30000);
 
     reset_component(true);
     emit_connected();
-    emit_data("presence/presence-bacad4/cmd/movement_threshold_cm", "bad");
-    assert(g_movement_threshold == 5);
-    emit_data("presence/presence-bacad4/cmd/movement_threshold_cm", "   ");
-    assert(g_movement_threshold == 5);
-    emit_retained_data("presence/presence-bacad4/cmd/movement_threshold_cm", "12");
-    assert(g_movement_threshold == 5);
-    emit_data("presence/presence-bacad4/cmd/movement_threshold_cm", "12");
-    assert(g_movement_threshold == 12);
+    const char *bad[] = {"bad", "   ", "", "4", "301"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        emit_data("presence/presence-bacad4/cmd/presence_timeout_sec", bad[i]);
+        assert(g_hold_on_ms == 30000);
+    }
+    emit_retained_data("presence/presence-bacad4/cmd/presence_timeout_sec", "120");
+    assert(g_hold_on_ms == 30000);
+    emit_data("presence/presence-bacad4/cmd/presence_timeout_sec", "120");
+    assert(g_hold_on_ms == 120000);
+    g_hold_on_ms = 30000;
+
+    // Empty payloads are not commands.
+    emit_data("presence/presence-bacad4/cmd/restart", "");
+    assert(g_restart_called == 0);
 
     emit_data("presence/presence-bacad4/cmd/apply_config", "PRESS");
     assert(g_apply_called == 1);
@@ -478,13 +479,13 @@ static void test_v250_entity_set(void) {
     assert(payload_contains_for_topic(DISC("number", "mid_end"), "\"name\":\"Mid zone ends at\""));
     assert(payload_contains_for_topic(DISC("number", "min_distance"), "\"en\":false"));
     assert(payload_contains_for_topic(DISC("number", "radar_hold"), "\"en\":false"));
-    assert(payload_contains_for_topic(DISC("number", "movement_threshold"), "\"en\":false"));
     assert(payload_contains_for_topic(DISC("number", "smoothing"), "\"en\":false"));
 
     // Entities from older firmware are removed.
     const char *legacy[] = {
         DISC("number", "ld_trig_sens"), DISC("number", "ld_maint_sens"), DISC("number", "near_min"),
         DISC("sensor", "uptime"), DISC("sensor", "ld_fw"), DISC("binary_sensor", "movement_1"),
+        DISC("number", "movement_threshold"),
     };
     for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); ++i) {
         const char *payload = last_payload_for_topic(legacy[i]);
@@ -571,6 +572,12 @@ static void test_zones_contiguous_and_persisted(void) {
     // Presence at 140 cm now falls in the near zone.
     ha_mqtt_publish_presence(true, 1400);
     assert(last_payload_contains("presence/presence-bacad4/movement/near_range", "ON"));
+
+    // An unknown distance is shown as unknown, and in no zone.
+    ha_mqtt_publish_presence(true, -1);
+    assert(last_payload_contains("presence/presence-bacad4/presence", "ON"));
+    assert(last_payload_contains("presence/presence-bacad4/movement_distance_cm", "None"));
+    assert(last_payload_contains("presence/presence-bacad4/movement/near_range", "OFF"));
 
     g_setting_count = 0;
     printf("ok zones_contiguous_and_persisted\n");
@@ -688,6 +695,23 @@ static void test_ota_manifest_and_install_flow(void) {
     emit_data(OTA_INSTALL, "install");
     assert(g_ota_calls == 0);
 
+    // Also when it was withdrawn while the device was offline...
+    emit_retained_data(OTA_MANIFEST, OTA_GOOD_MANIFEST);
+    emit_connected();
+    ha_mqtt_tick();
+    assert(last_payload_contains(OTA_STATE, "\"latest_version\":\"9.9.0\""));
+    g_now_us += 11000000LL;
+    ha_mqtt_tick();
+    assert(last_payload_contains(OTA_STATE, "\"latest_version\":\"9.8.7\""));
+
+    // ...but an offer the broker still has survives a reconnect.
+    emit_retained_data(OTA_MANIFEST, OTA_GOOD_MANIFEST);
+    emit_connected();
+    emit_retained_data(OTA_MANIFEST, OTA_GOOD_MANIFEST);
+    g_now_us += 11000000LL;
+    ha_mqtt_tick();
+    assert(last_payload_contains(OTA_STATE, "\"latest_version\":\"9.9.0\""));
+
     printf("ok ota_manifest_and_install_flow\n");
 }
 
@@ -799,6 +823,32 @@ static void test_radar_settings_guarded_until_read(void) {
     printf("ok radar_settings_guarded_until_read\n");
 }
 
+static void test_radar_echo_payload(void) {
+    reset_component(true);
+    emit_connected();
+    assert(payload_contains_for_topic(DISC("sensor", "strongest_echo"), "\"json_attr_t\":\"presence/presence-bacad4/ld2420/echo\""));
+
+    // Largest possible values must still fit and form valid JSON.
+    ha_mqtt_radar_echo_t echo = {.radar_presence = true, .radar_distance_cm = 65535, .ignored_hits = 2000000000,
+                                 .strongest_gate = 6, .percent_of_threshold = 6553500};
+    for (int g = 0; g < HA_MQTT_RADAR_GATES; ++g) {
+        echo.energy[g] = 65535;
+        echo.move_threshold[g] = echo.still_threshold[g] = 4294967295U;
+    }
+    ha_mqtt_publish_radar_echo(&echo);
+    const char *payload = last_payload_for_topic("presence/presence-bacad4/ld2420/echo");
+    assert(payload);
+    cJSON *root = cJSON_Parse(payload);
+    assert(root);
+    double echo_m = cJSON_GetObjectItem(root, "echo_m")->valuedouble;
+    assert(echo_m > 4.54 && echo_m < 4.56);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(root, "energy")) == 16);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(root, "move_threshold")) == 16);
+    cJSON_Delete(root);
+
+    printf("ok radar_echo_payload\n");
+}
+
 int main(void) {
     test_discovery_without_command_topics();
     test_discovery_with_command_topics();
@@ -816,5 +866,6 @@ int main(void) {
     test_ota_pauses_telemetry();
     test_radar_health_and_heartbeat();
     test_radar_settings_guarded_until_read();
+    test_radar_echo_payload();
     return 0;
 }

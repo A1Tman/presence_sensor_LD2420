@@ -40,3 +40,7 @@ CONFIG_SECURE_BOOT_SIGNING_KEY="C:/Users/chris/.esp-keys/ld2420_ota_signing_key.
 # headroom over the 6 KB default (a 2.5.0 dev build overflowed it).
 CONFIG_MQTT_USE_CUSTOM_CONFIG=y
 CONFIG_MQTT_TASK_STACK_SIZE=8192
+
+# The main loop publishes over TLS from inside the radar frame callback; the
+# 3.5 KB default leaves little headroom for that.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144

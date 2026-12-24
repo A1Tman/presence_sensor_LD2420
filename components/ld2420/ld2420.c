@@ -964,6 +964,10 @@ static void parse_energy_packet(ld2420_t* sensor) {
         .timestamp = esp_timer_get_time(),
         .isValid = true,
     };
+    for (int g = 0; g < LD2420_GATE_COUNT; ++g) {
+        const uint8_t *e = &sensor->data_buffer[3 + 2 * g];
+        snapshot.gate_energy[g] = (uint16_t)(e[0] | (e[1] << 8));
+    }
 
     LD2420_DetectionState old_state = LD2420_NO_DETECTION;
     if (sensor->data_lock && xSemaphoreTake(sensor->data_lock, portMAX_DELAY) == pdTRUE) {

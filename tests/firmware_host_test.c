@@ -58,6 +58,9 @@ static bool g_radar_floods;              // endless garbage, answers nothing
 static bool g_radar_command_mode;
 static bool g_person;                    // what the radar currently reports
 static int g_distance_cm;
+static int g_echo_cm = -1;               // where something reflects strongly, -1 = nowhere
+static int g_radar_restarts;
+static esp_reset_reason_t g_reset_reason = ESP_RST_POWERON;
 static uint32_t g_radar_regs[64];
 static uint8_t g_rx[512];
 static int g_rx_len;
@@ -71,6 +74,11 @@ static void radar_send_frame(void) {
     f[6] = g_person;
     f[7] = (uint8_t)(g_distance_cm & 0xff);
     f[8] = (uint8_t)(g_distance_cm >> 8);
+    for (int g = 0; g < 16; ++g) {
+        int energy = (g_echo_cm >= 0 && g == g_echo_cm / 70) ? (g < 2 ? 65000 : 900) : 40;
+        f[9 + 2 * g] = (uint8_t)(energy & 0xff);
+        f[10 + 2 * g] = (uint8_t)(energy >> 8);
+    }
     f[41] = 0xF8; f[42] = 0xF7; f[43] = 0xF6; f[44] = 0xF5;
     rx_put(f, sizeof(f));
 }
@@ -83,6 +91,17 @@ static void radar_ack(uint8_t cmd, const uint8_t *data, int len) {
     rx_put(f, 14 + len);
 }
 
+// This radar loses its settings when it restarts.
+static void radar_factory_settings(void) {
+    static const uint32_t trigger[16] = {60000, 30000, 400, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250};
+    static const uint32_t maintain[16] = {40000, 20000, 200, 200, 200, 200, 200, 150, 150, 100, 100, 100, 100, 100, 100, 100};
+    g_radar_regs[0] = 0;
+    g_radar_regs[1] = 12;
+    g_radar_regs[4] = 30;
+    memcpy(&g_radar_regs[0x10], trigger, sizeof(trigger));
+    memcpy(&g_radar_regs[0x20], maintain, sizeof(maintain));
+}
+
 int uart_write_bytes(uart_port_t port, const char *src, size_t size) {
     (void)port;
     const uint8_t *b = (const uint8_t *)src;
@@ -92,8 +111,8 @@ int uart_write_bytes(uart_port_t port, const char *src, size_t size) {
 
     switch (b[6]) {
         case 0xFF: g_radar_command_mode = true; radar_ack(b[6], NULL, 0); break;
-        case 0xFE:
-        case 0x68: radar_ack(b[6], NULL, 0); g_radar_command_mode = false; break;
+        case 0x68: g_radar_restarts++; radar_factory_settings();  // fall through
+        case 0xFE: radar_ack(b[6], NULL, 0); g_radar_command_mode = false; break;
         case 0x12: radar_ack(b[6], NULL, 0); break;
         case 0x07:
             g_radar_regs[arg[0] & 63] = (uint32_t)(arg[2] | arg[3] << 8 | arg[4] << 16);
@@ -229,7 +248,8 @@ static esp_event_handler_t g_wifi_handler, g_ip_handler;
 static int64_t g_ip_ms = -1;
 static EventBits_t g_event_bits;
 static oled_status_snapshot_cb_t g_oled_snapshot;
-static int g_nvs_presence_timeout = -1;
+static struct { char key[16]; int32_t value; } g_nvs[16];
+static int g_nvs_count;
 const char *const WIFI_EVENT = "wifi";
 const char *const IP_EVENT = "ip";
 
@@ -296,16 +316,29 @@ int gpio_get_level(gpio_num_t g) { (void)g; return g_person; }
 int nvs_open(const char *name, int mode, nvs_handle_t *out) { (void)mode; *out = 1; return strcmp(name, "ld2420_app") ? ESP_FAIL : ESP_OK; }
 int nvs_get_i32(nvs_handle_t h, const char *key, int32_t *out) {
     (void)h;
-    if (strcmp(key, "pres_to_s") || g_nvs_presence_timeout < 0) return ESP_FAIL;
-    *out = g_nvs_presence_timeout;
+    for (int i = 0; i < g_nvs_count; ++i) {
+        if (!strcmp(g_nvs[i].key, key)) { *out = g_nvs[i].value; return ESP_OK; }
+    }
+    return ESP_FAIL;
+}
+int nvs_set_i32(nvs_handle_t h, const char *key, int32_t v) {
+    (void)h;
+    CHECK(strlen(key) < 16);  // NVS limit
+    int i = 0;
+    while (i < g_nvs_count && strcmp(g_nvs[i].key, key)) i++;
+    CHECK(i < 16);
+    if (i == g_nvs_count) g_nvs_count++;
+    snprintf(g_nvs[i].key, sizeof(g_nvs[i].key), "%s", key);
+    g_nvs[i].value = v;
     return ESP_OK;
 }
-int nvs_set_i32(nvs_handle_t h, const char *key, int32_t v) { (void)h; (void)key; (void)v; return ESP_OK; }
+static int nvs_value(const char *key) { int32_t v; return nvs_get_i32(1, key, &v) == ESP_OK ? (int)v : -1; }
 const esp_app_desc_t *esp_app_get_description(void) { static const esp_app_desc_t d = {"9.8.7"}; return &d; }
 void esp_efuse_mac_get_default(uint8_t mac[6]) { static const uint8_t m[6] = {0x50, 0x78, 0x7d, 0xba, 0xca, 0xd4}; memcpy(mac, m, 6); }
 void esp_chip_info(esp_chip_info_t *out) { memset(out, 0, sizeof(*out)); }
 const char *esp_err_to_name(esp_err_t err) { (void)err; return "ERR"; }
 void esp_restart(void) { CHECK(!"unexpected restart"); }
+esp_reset_reason_t esp_reset_reason(void) { return g_reset_reason; }
 bool oled_status_init(oled_status_snapshot_cb_t cb, const char *version) { (void)version; g_oled_snapshot = cb; return true; }
 esp_err_t device_creds_load(device_creds_t *out) {
     memset(out, 0, sizeof(*out));
@@ -329,13 +362,14 @@ static oled_status_snapshot_t oled(void) {
 #define AT(s) if (g_now_ms == (int64_t)((s) * 1000))
 #define DONE() longjmp(g_finished, 1)
 
-static void person(int cm) { g_person = true; g_distance_cm = cm; }
-static void nobody(void) { g_person = false; g_distance_cm = 0; }
+static void person(int cm) { g_person = true; g_distance_cm = g_echo_cm = cm; }
+static void nobody(void) { g_person = false; g_distance_cm = 0; g_echo_cm = -1; }
+static void radar_holds_presence(void) { g_person = true; g_distance_cm = 0; g_echo_cm = -1; }
 
 static void walk_in_and_out(void) {
     AT(5) { CHECK(ha_available()); CHECK(ha_is("presence", "OFF")); }
     AT(10) person(150);
-    AT(11) { CHECK(ha_is("presence", "ON")); CHECK(ha_is("movement/mid_range", "ON")); }
+    AT(12) { CHECK(ha_is("presence", "ON")); CHECK(ha_is("movement/mid_range", "ON")); }
     AT(30) nobody();
     AT(59) CHECK(ha_is("presence", "ON"));
     AT(61) { CHECK(ha_is("presence", "OFF")); CHECK(ha_is("movement/mid_range", "OFF")); }
@@ -417,7 +451,7 @@ static void starts_without_radar(void) {
         CHECK(ha_available());
         CHECK(ha_is("presence", "ON"));
         CHECK(ha_is("radar_fault", "OFF"));
-        CHECK(ha_is("cfg/ld2420/detection_range_m", "6.3"));
+        CHECK(ha_is("cfg/ld2420/detection_range_m", "7.0"));
         CHECK(ha_is("ld2420/fw_version", "v1.5.8"));
         DONE();
     }
@@ -428,11 +462,10 @@ static void starts_with_flooding_radar(void) {
     AT(15) { CHECK(ha_is("status", "online")); CHECK(ha_is("radar/status", "offline")); DONE(); }
 }
 
-static void single_idle_frame_is_ignored(void) {
+static void radar_nobody_is_final(void) {
     AT(10) person(150);
     AT(20) nobody();
-    AT(70) g_distance_cm = 240;  // "nobody", but with a distance
-    AT(70.1) g_distance_cm = 0;
+    if (g_now_ms > 20000) g_distance_cm = (g_now_ms / 200) % 2 ? 240 : 252;  // "nobody", but with a distance
     AT(110) { CHECK(ha_is("presence", "OFF")); CHECK(ha_changes("presence") == 3); DONE(); }
 }
 
@@ -440,7 +473,7 @@ static void new_visit_ignores_old_distances(void) {
     for (int i = 0; i < 12; ++i) AT(10 + i * 0.3) person(380 - i * 8);
     AT(20) nobody();
     AT(70) person(60);
-    AT(71) {
+    AT(72) {
         CHECK(ha_is("movement/near_range", "ON"));
         CHECK(ha_is("movement/far_range", "OFF"));
         CHECK(ha_is("movement_distance_cm", "60.0"));
@@ -464,11 +497,100 @@ static void distance_beyond_four_metres(void) {
     }
 }
 
+// The radar still reports presence but no distance: HA must not keep showing
+// the last one, nor the zone it was in.
+static void lost_distance_is_cleared(void) {
+    AT(10) person(150);
+    AT(20) { radar_holds_presence(); }
+    AT(45) CHECK(ha_is("movement_distance_cm", "150.0"));
+    AT(55) {
+        CHECK(ha_is("presence", "ON"));
+        CHECK(ha_is("movement_distance_cm", "None"));
+        CHECK(ha_is("movement/mid_range", "OFF"));
+        person(300);
+    }
+    AT(56) { CHECK(ha_is("movement_distance_cm", "300.0")); CHECK(ha_is("movement/far_range", "ON")); nobody(); }
+    AT(90) { CHECK(ha_is("presence", "OFF")); CHECK(ha_is("movement_distance_cm", "None")); DONE(); }
+}
+
+// One hit from noise: the radar then holds presence for its own 30 s.
+static void single_hit_is_ignored(void) {
+    AT(20) person(630);
+    AT(20.2) radar_holds_presence();
+    AT(50.2) nobody();
+    AT(120) {
+        CHECK(ha_changes("presence") == 1);  // only the first OFF
+        CHECK(strstr(ha("ld2420/echo"), "\"ignored_hits\":1"));
+        person(300);
+    }
+    AT(121.5) { CHECK(ha_is("presence", "ON")); DONE(); }
+}
+
+// Someone the radar keeps detecting is reported even if no echo is strong.
+static void weak_but_lasting_detection_counts(void) {
+    AT(20) radar_holds_presence();
+    AT(50) CHECK(ha_is("presence", "OFF"));
+    AT(54) { CHECK(ha_is("presence", "ON")); DONE(); }
+}
+
+static void echo_shows_what_holds_presence(void) {
+    AT(10) { g_person = true; g_echo_cm = 640; }  // presence without a distance
+    AT(80) {
+        CHECK(strstr(ha("ld2420/echo"), "\"echo_m\":6.65"));
+        CHECK(strstr(ha("ld2420/echo"), "\"radar_presence\":true"));
+        CHECK(strstr(ha("ld2420/echo"), "\"percent_of_threshold\":900"));
+        DONE();
+    }
+}
+
+static void restart_also_restarts_radar(void) {
+    AT(0.01) g_reset_reason = ESP_RST_SW;
+    AT(15) { CHECK(g_radar_restarts == 1); CHECK(ha_available()); CHECK(ha_is("ld2420/fw_version", "v1.5.8")); DONE(); }
+}
+
+static void power_up_does_not_restart_radar(void) {
+    AT(15) { CHECK(g_radar_restarts == 0); CHECK(ha_available()); DONE(); }
+}
+
 static void setting_is_written_to_radar(void) {
     AT(10) mqtt_command("ld2420/detection_range_m", "4.9");
     AT(20) { CHECK(g_radar_regs[1] == 6); CHECK(ha_is("cfg/ld2420/detection_range_m", "4.9")); }
     AT(30) mqtt_command("ld2420/sensitivity", "Low");
     AT(50) { CHECK(g_radar_regs[0x12] == 640); CHECK(ha_is("cfg/ld2420/sensitivity", "Low")); DONE(); }
+}
+
+static void settings_survive_radar_restart(void) {
+    AT(0.01) {
+        g_reset_reason = ESP_RST_SW;
+        nvs_set_i32(1, "ld_min_gate", 0); nvs_set_i32(1, "ld_max_gate", 6);
+        nvs_set_i32(1, "ld_delay_s", 30); nvs_set_i32(1, "ld_sens", 0);
+    }
+    AT(25) {
+        CHECK(g_radar_restarts == 1);
+        CHECK(g_radar_regs[1] == 6);
+        CHECK(g_radar_regs[0x12] == 640);
+        CHECK(ha_is("cfg/ld2420/detection_range_m", "4.9"));
+        CHECK(ha_is("cfg/ld2420/sensitivity", "Low"));
+        CHECK(ha_changes("cfg/ld2420/detection_range_m") == 1);  // factory value never shown
+        DONE();
+    }
+}
+
+static void settings_survive_radar_power_loss(void) {
+    AT(10) { mqtt_command("ld2420/detection_range_m", "4.9"); mqtt_command("ld2420/sensitivity", "High"); }
+    AT(30) {
+        CHECK(nvs_value("ld_max_gate") == 6);
+        CHECK(nvs_value("ld_sens") == 2);
+        g_radar_alive = false;
+        radar_factory_settings();
+    }
+    AT(45) g_radar_alive = true;
+    AT(60) { CHECK(g_radar_regs[1] == 6); CHECK(g_radar_regs[0x12] == 240); CHECK(ha_is("cfg/ld2420/detection_range_m", "4.9")); DONE(); }
+}
+
+// Settings that were never changed from HA are left as the radar has them.
+static void unsaved_settings_are_left_alone(void) {
+    AT(20) { CHECK(g_radar_regs[1] == 9); CHECK(nvs_value("ld_max_gate") == -1); DONE(); }
 }
 
 static void setting_is_retried(void) {
@@ -484,9 +606,10 @@ static void rejected_setting_is_not_shown_as_applied(void) {
         mqtt_command("ld2420/sensitivity", "High");
     }
     AT(60) {
-        CHECK(g_radar_regs[1] == 8);
-        CHECK(ha_is("cfg/ld2420/detection_range_m", "6.3"));
+        CHECK(g_radar_regs[1] == 9);
+        CHECK(ha_is("cfg/ld2420/detection_range_m", "7.0"));
         CHECK(ha_is("cfg/ld2420/sensitivity", "Medium"));
+        CHECK(nvs_value("ld_max_gate") == -1);
         DONE();
     }
 }
@@ -501,11 +624,20 @@ static const struct { const char *name; void (*step)(void); int presence_timeout
     {"restart_clears_old_zone_states", restart_clears_old_zone_states, 30},
     {"starts_without_radar", starts_without_radar, 30},
     {"starts_with_flooding_radar", starts_with_flooding_radar, 30},
-    {"single_idle_frame_is_ignored", single_idle_frame_is_ignored, 30},
+    {"radar_nobody_is_final", radar_nobody_is_final, 30},
+    {"lost_distance_is_cleared", lost_distance_is_cleared, 30},
+    {"single_hit_is_ignored", single_hit_is_ignored, 30},
+    {"weak_but_lasting_detection_counts", weak_but_lasting_detection_counts, 30},
+    {"echo_shows_what_holds_presence", echo_shows_what_holds_presence, 30},
+    {"restart_also_restarts_radar", restart_also_restarts_radar, 30},
+    {"power_up_does_not_restart_radar", power_up_does_not_restart_radar, 30},
     {"new_visit_ignores_old_distances", new_visit_ignores_old_distances, 30},
     {"distance_settles_when_target_stops", distance_settles_when_target_stops, 30},
     {"distance_beyond_four_metres", distance_beyond_four_metres, 30},
     {"setting_is_written_to_radar", setting_is_written_to_radar, 30},
+    {"settings_survive_radar_restart", settings_survive_radar_restart, 30},
+    {"settings_survive_radar_power_loss", settings_survive_radar_power_loss, 30},
+    {"unsaved_settings_are_left_alone", unsaved_settings_are_left_alone, 30},
     {"setting_is_retried", setting_is_retried, 30},
     {"rejected_setting_is_not_shown_as_applied", rejected_setting_is_not_shown_as_applied, 30},
 };
@@ -539,15 +671,12 @@ static void advance(int ms) {
 }
 
 static int run_scenario(int index) {
-    // Radar as configured at the factory, except for a range of 6.3 m.
-    static const uint32_t trigger[16] = {60000, 30000, 400, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250};
-    static const uint32_t maintain[16] = {40000, 20000, 200, 200, 200, 200, 200, 150, 150, 100, 100, 100, 100, 100, 100, 100};
-    g_radar_regs[1] = 8;
-    memcpy(&g_radar_regs[0x10], trigger, sizeof(trigger));
-    memcpy(&g_radar_regs[0x20], maintain, sizeof(maintain));
+    // Radar as configured at the factory, except for a range of 7.0 m.
+    radar_factory_settings();
+    g_radar_regs[1] = 9;
 
     g_scenario = SCENARIOS[index].name;
-    g_nvs_presence_timeout = SCENARIOS[index].presence_timeout_s;
+    nvs_set_i32(1, "pres_to_s", SCENARIOS[index].presence_timeout_s);
     g_step = SCENARIOS[index].step;
     if (setjmp(g_finished) == 0) {
         app_main();

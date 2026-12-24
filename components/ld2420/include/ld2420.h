@@ -14,6 +14,8 @@
 #define LD2420_RX_BUF_SIZE 512
 #define LD2420_TX_BUF_SIZE 256
 
+#define LD2420_GATE_COUNT 16      // gates 0..15, each ~70 cm deep
+
 // Detection states
 typedef enum {
     LD2420_NO_DETECTION = 0,
@@ -26,6 +28,7 @@ typedef struct {
     LD2420_DetectionState state;
     uint64_t timestamp;         // Timestamp in microseconds
     bool isValid;
+    uint16_t gate_energy[LD2420_GATE_COUNT]; // echo strength per gate, same unit as the thresholds
 } ld2420_data_t;
 
 // Forward declarations
@@ -70,8 +73,6 @@ struct ld2420_t {
     size_t buffer_index;
     bool config_mode;
 };
-
-#define LD2420_GATE_COUNT 16      // gates 0..15, each ~70 cm deep
 
 typedef struct {
     int min_gate;

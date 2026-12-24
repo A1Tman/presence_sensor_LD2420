@@ -57,10 +57,9 @@ static char s_topic_attrs[96];
 static char s_topic_rssi[96];
 static char s_topic_boot_time[96];
 static char s_topic_fwver[96];
+static char s_topic_radar_echo[96];
 
 /* Config state + command topics */
-static char s_topic_cfg_movement_thresh_stat[96];
-static char s_topic_cfg_movement_thresh_cmd[96];
 static char s_topic_cfg_presence_timeout_stat[96];
 static char s_topic_cfg_presence_timeout_cmd[96];
 
@@ -94,6 +93,10 @@ typedef struct {
     char     notes[128];
 } ota_manifest_t;
 static ota_manifest_t s_ota_manifest;
+// The broker sends the retained manifest right after a reconnect. If none has
+// arrived by this time, the offer was withdrawn meanwhile. 0 = not waiting.
+#define OTA_MANIFEST_WAIT_US (10LL * 1000000LL)
+static int64_t s_ota_manifest_due_us = 0;
 static bool s_ota_in_progress = false;
 static int  s_ota_percent = -1;
 static char s_ota_last_error[64];
@@ -504,9 +507,8 @@ static void derive_ids_and_topics(void) {
     snprintf(s_topic_radar_fault, sizeof(s_topic_radar_fault), "%s/radar_fault", s_topic_base);
     snprintf(s_topic_radar_status, sizeof(s_topic_radar_status), "%s/radar/status", s_topic_base);
     snprintf(s_topic_fwver, sizeof(s_topic_fwver), "%s/ld2420/fw_version", s_topic_base);
+    snprintf(s_topic_radar_echo, sizeof(s_topic_radar_echo), "%s/ld2420/echo", s_topic_base);
     
-    snprintf(s_topic_cfg_movement_thresh_stat, sizeof(s_topic_cfg_movement_thresh_stat), "%s/cfg/movement_threshold_cm", s_topic_base);
-    snprintf(s_topic_cfg_movement_thresh_cmd, sizeof(s_topic_cfg_movement_thresh_cmd), "%s/cmd/movement_threshold_cm", s_topic_base);
     snprintf(s_topic_cfg_presence_timeout_stat, sizeof(s_topic_cfg_presence_timeout_stat), "%s/cfg/presence_timeout_sec", s_topic_base);
     snprintf(s_topic_cfg_presence_timeout_cmd, sizeof(s_topic_cfg_presence_timeout_cmd), "%s/cmd/presence_timeout_sec", s_topic_base);
 
@@ -625,8 +627,8 @@ static void clear_entity(const char *component, const char *object_id) {
     pub(topic, "", 1);
 }
 
-// Entities published by firmware before 2.5.0. Clearing their retained
-// discovery configs makes Home Assistant remove them.
+// Entities published by older firmware. Clearing their retained discovery
+// configs makes Home Assistant remove them.
 static void clear_legacy_discovery(void) {
     static const char *const legacy[][2] = {
         {"sensor", "movement_distance"}, {"sensor", "rssi"}, {"sensor", "uptime"}, {"sensor", "ld_fw"},
@@ -637,6 +639,7 @@ static void clear_legacy_discovery(void) {
         {"number", "near_min"}, {"number", "near_max"}, {"number", "mid_min"},
         {"number", "mid_max"}, {"number", "far_min"}, {"number", "far_max"},
         {"button", "apply_config"},
+        {"number", "movement_threshold"},  // until 2.6.0
     };
     for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); ++i) {
         clear_entity(legacy[i][0], legacy[i][1]);
@@ -649,7 +652,7 @@ static const char *const ZONE_TITLES[ZONE_COUNT] = {"Near", "Mid", "Far"};
 static void clear_command_discovery_configs(void) {
     static const char *const numbers[] = {
         "detection_range", "presence_timeout", "near_end", "mid_end", "far_end",
-        "min_distance", "radar_hold", "movement_threshold", "smoothing",
+        "min_distance", "radar_hold", "smoothing",
     };
     for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); ++i) {
         clear_entity("number", numbers[i]);
@@ -722,16 +725,6 @@ static void publish_command_entities(const char *dev) {
             s_devid, s_topic_cfg_ld_delay_cmd, s_topic_cfg_ld_delay_stat, s_topic_status);
     } else {
         clear_entity("number", "radar_hold");
-    }
-
-    if (s_cfg.get_distance_thresh_cm && s_cfg.set_distance_thresh_cm) {
-        publish_entity("number", "movement_threshold", "movement_threshold", dev,
-            "\"name\":\"Movement threshold\",\"uniq_id\":\"%s_movement_threshold\",\"cmd_t\":\"%s\",\"stat_t\":\"%s\","
-            "\"min\":1,\"max\":50,\"step\":1,\"mode\":\"slider\",\"unit_of_meas\":\"cm\","
-            "\"ic\":\"mdi:walk\",\"ent_cat\":\"config\",\"en\":false," AVAIL_FIELDS,
-            s_devid, s_topic_cfg_movement_thresh_cmd, s_topic_cfg_movement_thresh_stat, s_topic_status);
-    } else {
-        clear_entity("number", "movement_threshold");
     }
 
     publish_entity("number", "smoothing", "distance_smoothing", dev,
@@ -839,6 +832,12 @@ static void publish_discovery_all(void) {
         "\"name\":\"Radar firmware\",\"uniq_id\":\"%s_radar_firmware\",\"stat_t\":\"%s\","
         "\"ic\":\"mdi:chip\",\"ent_cat\":\"diagnostic\"," AVAIL_FIELDS,
         s_devid, s_topic_fwver, s_topic_status);
+    publish_entity("sensor", "strongest_echo", "strongest_echo", dev_block,
+        "\"name\":\"Strongest echo\",\"uniq_id\":\"%s_strongest_echo\",\"stat_t\":\"%s\","
+        "\"val_tpl\":\"{{ value_json.echo_m }}\",\"json_attr_t\":\"%s\","
+        "\"dev_cla\":\"distance\",\"unit_of_meas\":\"m\",\"sug_dsp_prc\":1,"
+        "\"ic\":\"mdi:radar\",\"ent_cat\":\"diagnostic\"," RADAR_AVAIL_FIELDS,
+        s_devid, s_topic_radar_echo, s_topic_radar_echo, s_topic_status, s_topic_radar_status);
 
     if (s_cfg.command_topics_enabled) {
         publish_command_entities(dev_block);
@@ -926,9 +925,11 @@ static bool ota_download_active(void) {
     return active;
 }
 
+// Negative = unknown; HA shows "unknown" for the payload "None".
 static void publish_distance(int avg_mm) {
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%.1f", avg_mm / 10.0f);
+    if (!s_cfg.distance_supported) return;
+    char buf[16] = "None";
+    if (avg_mm >= 0) snprintf(buf, sizeof(buf), "%.1f", avg_mm / 10.0f);
     pub(s_topic_movement_distance, buf, 1);
 }
 
@@ -945,7 +946,7 @@ static void publish_state_snapshot(void) {
     if (!have) return;
 
     pub(s_topic_presence, present ? "ON" : "OFF", 1);
-    if (avg_mm >= 0 && s_cfg.distance_supported) publish_distance(avg_mm);
+    publish_distance(avg_mm);
     for (int i = 0; i < ZONE_COUNT; ++i) {
         pub(s_topic_zone_movement[i], zones[i] ? "ON" : "OFF", 1);
     }
@@ -1207,6 +1208,9 @@ static bool is_safe_url(const char *s) {
 // publish cannot erase a good one.
 static void handle_ota_manifest(const char *payload, int payload_len) {
     ota_manifest_t next = {0};
+    bool taken; ota_lock(&taken);
+    s_ota_manifest_due_us = 0;
+    ota_unlock(taken);
 
     if (payload_len > 0) {
         cJSON *root = cJSON_ParseWithLength(payload, (size_t)payload_len);
@@ -1242,11 +1246,19 @@ static void handle_ota_manifest(const char *payload, int payload_len) {
         ESP_LOGI(TAG, "OTA manifest cleared");
     }
 
-    bool taken; ota_lock(&taken);
+    ota_lock(&taken);
     s_ota_manifest = next;
     s_ota_last_error[0] = '\0';
     ota_unlock(taken);
     publish_ota_state();
+}
+
+static void forget_withdrawn_manifest_if_due(void) {
+    bool taken; ota_lock(&taken);
+    bool due = s_ota_manifest_due_us > 0 && s_connected &&
+               esp_timer_get_time() >= s_ota_manifest_due_us;
+    ota_unlock(taken);
+    if (due) handle_ota_manifest(NULL, 0);
 }
 
 static void handle_ota_install(void) {
@@ -1302,11 +1314,6 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             
             if (s_cfg.command_topics_enabled) {
                 /* Subscribe to config commands and publish initial states */
-                if (s_cfg.get_distance_thresh_cm && s_cfg.set_distance_thresh_cm) {
-                    esp_mqtt_client_subscribe(s_client, s_topic_cfg_movement_thresh_cmd, 1);
-                    char buf[16]; snprintf(buf, sizeof(buf), "%d", s_cfg.get_distance_thresh_cm());
-                    pub(s_topic_cfg_movement_thresh_stat, buf, 1);
-                }
                 if (s_cfg.get_hold_on_ms && s_cfg.set_hold_on_ms) {
                     esp_mqtt_client_subscribe(s_client, s_topic_cfg_presence_timeout_cmd, 1);
                     char buf[16];
@@ -1338,6 +1345,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                 }
 
                 if (s_cfg.action_ota_install) {
+                    bool taken; ota_lock(&taken);
+                    s_ota_manifest_due_us = s_ota_manifest.valid ? esp_timer_get_time() + OTA_MANIFEST_WAIT_US : 0;
+                    ota_unlock(taken);
                     esp_mqtt_client_subscribe(s_client, s_topic_ota_manifest_cmd, 1);
                     esp_mqtt_client_subscribe(s_client, s_topic_ota_install_cmd, 1);
                     publish_ota_state();
@@ -1399,7 +1409,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             break;
 
         case MQTT_EVENT_DATA:
-            if (e && e->data) {
+            // data is NULL for an empty payload, e.g. a cleared retained message.
+            if (e && (e->data || e->total_data_len == 0)) {
                 const char *t = NULL;
                 const char *payload = NULL;
                 int tlen = 0;
@@ -1423,6 +1434,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                     break;
                 }
 
+                if (!payload || payload_len <= 0) break;  // no other command is empty
+
                 // Reject retained command messages. The device only subscribes to
                 // /cmd/* topics, so any retained inbound is a replay risk: a
                 // retained PRESS on cmd/restart would re-trigger restart on every
@@ -1433,24 +1446,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                     break;
                 }
                 
-                /* Handle movement threshold command */
-                if (s_cfg.set_distance_thresh_cm && 
-                    tlen == (int)strlen(s_topic_cfg_movement_thresh_cmd) && 
-                    strncmp(t, s_topic_cfg_movement_thresh_cmd, tlen) == 0) {
-                    
-                    int v;
-                    if (safe_atoi(payload, payload_len, &v, 1, 50)) {
-                        s_cfg.set_distance_thresh_cm(v);
-                        char buf[16]; 
-                        snprintf(buf, sizeof(buf), "%d", v); 
-                        pub(s_topic_cfg_movement_thresh_stat, buf, 1);
-                        ESP_LOGI(TAG, "Set movement threshold: %d cm", v);
-                    } else {
-                        ESP_LOGW(TAG, "Invalid movement threshold value");
-                    }
-                    
                 /* Handle presence timeout command */
-                } else if (s_cfg.set_hold_on_ms && 
+                if (s_cfg.set_hold_on_ms && 
                           tlen == (int)strlen(s_topic_cfg_presence_timeout_cmd) && 
                           strncmp(t, s_topic_cfg_presence_timeout_cmd, tlen) == 0) {
                     
@@ -1637,6 +1634,7 @@ void ha_mqtt_init(const ha_mqtt_cfg_t *cfg) {
     s_boot_epoch_s = 0;
     s_radar_fault = -1;
     memset(&s_ota_manifest, 0, sizeof(s_ota_manifest));
+    s_ota_manifest_due_us = 0;
     s_ota_in_progress = false;
     s_ota_percent = -1;
     s_ota_last_error[0] = '\0';
@@ -1742,8 +1740,8 @@ static void update_state_locked(bool present, int distance_mm, bool settle,
     s_have_last = true;
     s_last_present = present;
 
-    if (new_visit) {
-        // Do not average with distances from the previous visit.
+    if (new_visit || !present || distance_mm < 0) {
+        // Unknown distance; also do not average with the previous visit.
         s_smooth_count = 0;
         s_avg_distance_mm = -1;
         s_last_distance_mm = -1;
@@ -1793,7 +1791,7 @@ void ha_mqtt_publish_presence(bool present, int distance_mm) {
 
     // Retain presence so HA keeps state across restarts
     pub(s_topic_presence, present ? "ON" : "OFF", 1);
-    if (present && distance_mm >= 0 && avg_mm >= 0) publish_distance(avg_mm);
+    publish_distance(avg_mm);
     publish_zone_updates(zone_updates);
 
     publish_periodic_diag_if_due();
@@ -1921,8 +1919,41 @@ void ha_mqtt_publish_radar_online(bool online) {
     publish_radar_status();
 }
 
+void ha_mqtt_publish_radar_echo(const ha_mqtt_radar_echo_t *echo) {
+    if (!echo || !is_connected_snapshot() || ota_download_active()) return;
+
+    // Middle of the gate, e.g. gate 6 (4.2-4.9 m) = 4.55 m.
+    int echo_cm = echo->strongest_gate * GATE_DEPTH_CM + GATE_DEPTH_CM / 2;
+    static char json[768];  // main task only; too large for its stack
+    int len = 0;
+    json_appendf(json, sizeof(json), &len,
+        "{\"echo_m\":%d.%02d,\"percent_of_threshold\":%d,\"radar_presence\":%s,"
+        "\"radar_distance_cm\":%d,\"ignored_hits\":%d",
+        echo_cm / 100, echo_cm % 100, echo->percent_of_threshold,
+        echo->radar_presence ? "true" : "false", echo->radar_distance_cm, echo->ignored_hits);
+    json_appendf(json, sizeof(json), &len, ",\"energy\":[");
+    for (int g = 0; g < HA_MQTT_RADAR_GATES; ++g) {
+        json_appendf(json, sizeof(json), &len, g ? ",%u" : "%u", (unsigned)echo->energy[g]);
+    }
+    json_appendf(json, sizeof(json), &len, "],\"still_threshold\":[");
+    for (int g = 0; g < HA_MQTT_RADAR_GATES; ++g) {
+        json_appendf(json, sizeof(json), &len, g ? ",%" PRIu32 : "%" PRIu32, echo->still_threshold[g]);
+    }
+    json_appendf(json, sizeof(json), &len, "],\"move_threshold\":[");
+    for (int g = 0; g < HA_MQTT_RADAR_GATES; ++g) {
+        json_appendf(json, sizeof(json), &len, g ? ",%" PRIu32 : "%" PRIu32, echo->move_threshold[g]);
+    }
+    json_appendf(json, sizeof(json), &len, "]}");
+    if (len < 0) {
+        ESP_LOGW(TAG, "Radar echo payload truncated");
+        return;
+    }
+    pub(s_topic_radar_echo, json, 0);
+}
+
 void ha_mqtt_tick(void) {
     settle_distance_if_due();
+    forget_withdrawn_manifest_if_due();
     if (is_connected_snapshot()) publish_periodic_diag_if_due();
 }
 

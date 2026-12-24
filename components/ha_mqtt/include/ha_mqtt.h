@@ -50,11 +50,9 @@ typedef struct {
     bool (*get_uart_presence_enabled)(void);
     void (*set_uart_presence_enabled)(bool);
 
-    // Presence source and distance threshold
+    // Presence source
     int  (*get_presence_source)(void);           // 0=out,1=uart,2=combined,3=distance
     void (*set_presence_source)(int);
-    int  (*get_distance_thresh_cm)(void);
-    void (*set_distance_thresh_cm)(int);
     bool (*get_distance_presence_enable)(void);
     void (*set_distance_presence_enable)(bool);
 
@@ -124,7 +122,8 @@ void ha_mqtt_stop(void);
 bool ha_mqtt_is_connected(void);
 
 /**
- * Publish presence + optional distance (mm). distance_mm < 0 if unknown.
+ * Publish presence + distance (mm). With distance_mm < 0 (unknown) HA shows no
+ * distance and no zone as occupied.
  * Call once with the first radar reading and then on changes; the state is
  * cached and republished on reconnect and every 30 s.
  */
@@ -180,6 +179,23 @@ void ha_mqtt_publish_radar_fault(bool fault);
  * Treated as "not sending" until the first call.
  */
 void ha_mqtt_publish_radar_online(bool online);
+
+#define HA_MQTT_RADAR_GATES 16
+
+/** What the radar measured, per 70 cm distance gate. */
+typedef struct {
+    bool     radar_presence;        // presence as reported by the radar itself
+    int      radar_distance_cm;     // 0 = the radar gave no distance
+    int      ignored_hits;          // single hits dismissed since the last restart
+    int      strongest_gate;        // gate with the strongest echo for its threshold
+    int      percent_of_threshold;  // that echo relative to the still threshold
+    uint16_t energy[HA_MQTT_RADAR_GATES];
+    uint32_t move_threshold[HA_MQTT_RADAR_GATES];
+    uint32_t still_threshold[HA_MQTT_RADAR_GATES];
+} ha_mqtt_radar_echo_t;
+
+/** Publish the raw radar echoes for the "Strongest echo" diagnostic sensor. */
+void ha_mqtt_publish_radar_echo(const ha_mqtt_radar_echo_t *echo);
 
 /**
  * Call regularly from the main loop: refreshes all states, the Wi-Fi signal

@@ -262,11 +262,27 @@ static void test_get_current_data_timeout_returns_last_snapshot(void) {
     printf("ok ld2420_get_current_data_timeout_returns_last_snapshot\n");
 }
 
+static void test_energy_frame_with_gate_energies(void) {
+    ld2420_t sensor = test_sensor();
+    uint8_t frame[45] = {0xF4, 0xF3, 0xF2, 0xF1, 35, 0, 1, 0x2C, 0x01};  // presence, 300 cm
+    for (int g = 0; g < LD2420_GATE_COUNT; ++g) {
+        frame[9 + 2 * g] = (uint8_t)g;
+        frame[10 + 2 * g] = 0x02;
+    }
+    memcpy(frame + 41, DATA_FOOTER, 4);
+    for (size_t i = 0; i < sizeof(frame); ++i) parse_byte(&sensor, frame[i]);
+    ld2420_data_t data = ld2420_get_current_data(&sensor);
+    assert(data.isValid && data.state == LD2420_DETECTION_ACTIVE && data.distance == 300);
+    assert(data.gate_energy[0] == 0x0200 && data.gate_energy[15] == 0x020F);
+    printf("ok ld2420_energy_frame_with_gate_energies\n");
+}
+
 int main(void) {
     test_read_response_skips_noise();
     test_read_response_rejects_bad_footer_then_recovers();
     test_read_response_times_out_on_partial_frame();
     test_read_ack_status_failure();
     test_get_current_data_timeout_returns_last_snapshot();
+    test_energy_frame_with_gate_energies();
     return 0;
 }

@@ -19,7 +19,7 @@
 - [x] Add host tests for MQTT discovery, command gating, reconnect republish, and LD2420 frame parsing.
 - [x] Add focused tests for main presence state transitions (`tests/firmware_host_test.c`).
 - [ ] Add focused tests for zone normalization edge cases.
-- [ ] Clear the pending OTA release at once when the retained manifest is removed (now only after the next reconnect).
+- [x] Clear the pending OTA release at once when the retained manifest is removed.
 
 ## Review Workflow
 

@@ -54,12 +54,22 @@ This firmware publishes HA discovery. After boot you’ll see a device with:
 
 - `binary_sensor`: Presence, Near/Mid/Far zone
 - `sensor`: Distance (cm)
-- Settings: Sensitivity, Detection range (m), Ignore closer than (m), Presence timeout (s), Near/Mid/Far zone ends at (cm), Radar hold time (s), Movement threshold (cm), Distance smoothing
-- Diagnostics: Radar (problem), Radar firmware, Signal (dBm), Last restart
-- `button`: Restart, Resend discovery
+- Settings: Sensitivity, Detection range (m), Ignore closer than (m), Presence timeout (s), Near/Mid/Far zone ends at (cm), Radar hold time (s), Distance smoothing
+- Diagnostics: Radar (problem), Strongest echo (m), Radar firmware, Signal (dBm), Last restart
+- `button`: Restart (ESP32 and radar), Resend discovery
 - `update`: Firmware - shows "Update available" and installs OTA releases
 
 Some of the rarely used entities are disabled by default.
+
+### What counts as presence
+
+- **Arrival**: when the room is empty, one radar hit is not enough. Presence turns on when an echo above the movement threshold is seen again at least 1 s after the first, or when the radar keeps reporting presence for longer than its own hold time + 2 s. A single hit from noise is ignored.
+- **Staying**: once presence is on, every detection by the radar keeps it on. It turns off when the radar has reported "nobody" for the presence timeout.
+- **Distance**: becomes *unknown*, and all zones turn off, when presence ends or when the radar has given no distance for the presence timeout.
+
+### Finding out what triggers the radar
+
+*Strongest echo* shows the distance with the strongest echo relative to its threshold, sent every minute and at every presence event. Its attributes hold the raw data: `energy`, `still_threshold` and `move_threshold` for each 70 cm gate (peaks since the previous message), `percent_of_threshold`, the radar's own `radar_presence` and `radar_distance_cm`, and `ignored_hits` since the last restart. An echo that stays above 100 % in an empty room is what keeps presence on.
 
 ### When the radar or the connection fails
 
@@ -67,6 +77,8 @@ Some of the rarely used entities are disabled by default.
 - **Radar back**: the room must be seen empty for the full presence timeout before presence turns off.
 - **No radar at power-up**: Wi‑Fi, MQTT and OTA work as usual; the radar is picked up as soon as it answers.
 - **Connection lost**: after reconnecting, the current state is sent, and the full state is repeated every 30 s. State messages use QoS 0 on purpose: with QoS 1 the MQTT client resends old, unconfirmed messages after a reconnect, which could replace the current state.
+- **Radar stuck**: the Restart button and firmware updates also restart the radar itself. That does not clear every fault: if presence stays on, disconnect the power for 10 seconds.
+- **Radar loses its settings**: the radar can forget them when it restarts. The ESP32 keeps the settings made in Home Assistant and writes them back when the radar reports different ones at start-up or after an outage.
 - **Setting not accepted by the radar**: it is tried 3 times. If that fails, Home Assistant shows the radar’s real setting again.
 
 Distance is reported up to the radar’s full range (11.2 m). Lower *Detection range* to the distance to the far wall: 24 GHz radar can see through light walls and doors.
@@ -84,10 +96,11 @@ Changed settings are written to the radar automatically after 2 s. Restart is ra
 Base topic: `presence/<device-id>`
 
 - State: `/presence` (`ON`/`OFF`)
-- Distance: `/movement_distance_cm` (float cm)
+- Distance: `/movement_distance_cm` (float cm, `None` = unknown)
 - Availability: `/status` (`online` retained, `offline` LWT) for the device, `/radar/status` (`online`/`offline`) for the radar. Presence, distance and zones need both to be `online`.
 - Radar problem: `/radar_fault` (`ON`/`OFF`)
 - RSSI: `/rssi`, last restart: `/last_restart`
+- Raw radar echoes: `/ld2420/echo` (JSON, not retained)
 - Zones: `/movement/near_range`, `/mid_range`, `/far_range` (`ON`/`OFF`)
 - Numbers publish retained states under `/cfg/...` and receive commands under `/cmd/...`
 - OTA: state `/ota/state` (JSON for the HA update entity); retained manifest in `/cmd/ota/manifest`; install command `/cmd/ota/install`
